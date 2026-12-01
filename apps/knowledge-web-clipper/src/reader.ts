@@ -3,6 +3,7 @@ import { applyCascadeSelection, normalizeHeadingSelections } from "./heading-cas
 import { stripSectionAnchors } from "./markdown-utils.js";
 import { renderDocument } from "./reader-renderer.js";
 import { buildSectionElementIndex, sectionIdAtReadingLine } from "./reader-progress.js";
+import { collectSectionIds, nearestOutlineTarget } from "./reader-outline-sync.js";
 import { getSettings, setActiveServerProfile } from "./settings.js";
 import { bindThemeModePreference } from "./theme.js";
 import { hasServerProfileChange, renderServerProfileOptions } from "./server-profiles.js";
@@ -80,6 +81,14 @@ let profileSwitchInProgress = false;
 let toastTimer: number | undefined;
 let updateCheckGeneration = 0;
 let sectionElementIndex = new Map<string, HTMLElement>();
+let contentSectionIds: string[] = [];
+let outlineTargets = new Set<string>();
+let outlineLinkByTarget = new Map<string, HTMLAnchorElement>();
+let outlineAncestorsByTarget = new Map<string, OutlineAncestor[]>();
+let activeOutlineTarget: string | null = null;
+let outlineSyncFrame: number | null = null;
+let outlineSyncSuppressedUntil = 0;
+let sectionFlashTimer: number | undefined;
 let readingProgressReady = false;
 let readingProgressTimer: number | undefined;
 let lastPersistedReadingSectionId: string | null = null;
@@ -112,6 +121,7 @@ topButton.addEventListener("click", () => {
 globalThis.addEventListener("scroll", () => {
   topButton.hidden = globalThis.scrollY < 360;
   scheduleReadingProgressSave();
+  scheduleOutlineSync();
 }, { passive: true });
 
 outlineCollapseToggle.addEventListener("click", () => {
@@ -188,6 +198,17 @@ contentOutput.addEventListener("mouseup", () => {
     }
     showAnnotationToolbar(selection, sectionEl);
   }, 10);
+});
+
+contentOutput.addEventListener("click", (event) => {
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  if (target.closest(".annotation-popup, .summary-inline-popup, .summary-indicator, #annotation-toolbar")) return;
+  const sectionElement = target.closest<HTMLElement>("[data-section-id]");
+  const sectionId = sectionElement?.dataset.sectionId;
+  if (!sectionId || outlineTargets.size === 0) return;
+  outlineSyncSuppressedUntil = 0;
+  setActiveOutlineTarget(nearestOutlineTarget(contentSectionIds, outlineTargets, sectionId));
 });
 
 document.addEventListener("click", (e) => {
@@ -307,6 +328,7 @@ async function renderReaderDocument(documentModel: KnowledgeDocument, restoreSec
   });
   currentDocId = documentModel.doc_id;
   sectionElementIndex = buildSectionElementIndex(contentOutput);
+  contentSectionIds = collectSectionIds(contentOutput);
 
   if (!restoreSectionId) {
     readingProgressReady = true;
@@ -584,6 +606,11 @@ interface OutlineNode {
   children: OutlineNode[];
 }
 
+interface OutlineAncestor {
+  toggle: HTMLButtonElement;
+  list: HTMLElement;
+}
+
 function buildOutlineTree(entries: DocumentOutlineEntry[]): OutlineNode[] {
   const root: OutlineNode[] = [];
   const stack: OutlineNode[] = [];
@@ -599,7 +626,12 @@ function buildOutlineTree(entries: DocumentOutlineEntry[]): OutlineNode[] {
   return root;
 }
 
-function renderOutlineTree(nodes: OutlineNode[], parentElement: HTMLElement, depth: number = 0): void {
+function renderOutlineTree(
+  nodes: OutlineNode[],
+  parentElement: HTMLElement,
+  depth: number = 0,
+  ancestors: OutlineAncestor[] = []
+): void {
   const list = document.createElement("ul");
   list.className = "outline-tree";
 
@@ -613,8 +645,16 @@ function renderOutlineTree(nodes: OutlineNode[], parentElement: HTMLElement, dep
       link.href = "#";
       link.textContent = node.entry.title;
       link.className = `outline-link depth-${Math.min(depth, 2)}`;
+      link.dataset.outlineTarget = target;
+      if (target !== "top") {
+        outlineTargets.add(target);
+        outlineLinkByTarget.set(target, link);
+        outlineAncestorsByTarget.set(target, [...ancestors]);
+      }
       link.addEventListener("click", (event) => {
         event.preventDefault();
+        outlineSyncSuppressedUntil = performance.now() + 800;
+        setActiveOutlineTarget(target === "top" ? null : target);
         scrollToOutlineTarget(target);
       });
       li.append(link);
@@ -630,7 +670,6 @@ function renderOutlineTree(nodes: OutlineNode[], parentElement: HTMLElement, dep
     if (node.children.length > 0) {
       const childList = document.createElement("ul");
       childList.className = "outline-tree";
-      renderOutlineTree(node.children, childList, depth + 1);
 
       const toggle = document.createElement("button");
       toggle.className = "outline-toggle";
@@ -645,6 +684,7 @@ function renderOutlineTree(nodes: OutlineNode[], parentElement: HTMLElement, dep
         childList.hidden = expanded;
       });
 
+      renderOutlineTree(node.children, childList, depth + 1, [...ancestors, { toggle, list: childList }]);
       li.prepend(toggle);
       li.append(childList);
     }
@@ -657,8 +697,7 @@ function renderOutlineTree(nodes: OutlineNode[], parentElement: HTMLElement, dep
 
 function hasOutlineTarget(target: string): boolean {
   if (target === "top") return true;
-  return Array.from(contentOutput.querySelectorAll<HTMLElement>("[data-section-id]"))
-    .some((element) => element.dataset.sectionId === target);
+  return sectionElementIndex.has(target);
 }
 
 function scrollToOutlineTarget(target: string): void {
@@ -666,13 +705,84 @@ function scrollToOutlineTarget(target: string): void {
     globalThis.scrollTo({ top: 0, behavior: "smooth" });
     return;
   }
-  const element = Array.from(contentOutput.querySelectorAll<HTMLElement>("[data-section-id]"))
-    .find((candidate) => candidate.dataset.sectionId === target);
-  element?.scrollIntoView({ behavior: "smooth", block: "start" });
+  const element = sectionElementIndex.get(target) ??
+    Array.from(contentOutput.querySelectorAll<HTMLElement>("[data-section-id]"))
+      .find((candidate) => candidate.dataset.sectionId === target);
+  if (!element) return;
+  const targetTop = element.getBoundingClientRect().top + globalThis.scrollY - 140;
+  globalThis.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
+  flashSection(element);
+}
+
+function flashSection(element: HTMLElement): void {
+  for (const stale of Array.from(contentOutput.querySelectorAll(".outline-target-flash"))) {
+    stale.classList.remove("outline-target-flash");
+  }
+  if (sectionFlashTimer !== undefined) globalThis.clearTimeout(sectionFlashTimer);
+  // Force a reflow so clicking the same entry again restarts the animation.
+  void element.offsetWidth;
+  element.classList.add("outline-target-flash");
+  sectionFlashTimer = globalThis.setTimeout(() => {
+    element.classList.remove("outline-target-flash");
+    sectionFlashTimer = undefined;
+  }, 1800);
+}
+
+function scheduleOutlineSync(): void {
+  if (outlineSyncFrame !== null) return;
+  outlineSyncFrame = globalThis.requestAnimationFrame(() => {
+    outlineSyncFrame = null;
+    syncOutlineToReadingPosition();
+  });
+}
+
+function syncOutlineToReadingPosition(): void {
+  if (outlineTargets.size === 0) return;
+  if (performance.now() < outlineSyncSuppressedUntil) return;
+  const sectionId = currentVisibleSectionId();
+  setActiveOutlineTarget(nearestOutlineTarget(contentSectionIds, outlineTargets, sectionId));
+}
+
+function setActiveOutlineTarget(target: string | null): void {
+  if (target === activeOutlineTarget) return;
+  activeOutlineTarget = target;
+  for (const [sectionId, link] of outlineLinkByTarget) {
+    const active = sectionId === target;
+    link.classList.toggle("outline-link-active", active);
+    if (active) link.setAttribute("aria-current", "true");
+    else link.removeAttribute("aria-current");
+  }
+  if (target) {
+    const link = outlineLinkByTarget.get(target);
+    if (link) revealOutlineLink(target, link);
+  }
+}
+
+function revealOutlineLink(target: string, link: HTMLAnchorElement): void {
+  for (const ancestor of outlineAncestorsByTarget.get(target) ?? []) {
+    if (!ancestor.list.hidden) continue;
+    ancestor.list.hidden = false;
+    ancestor.toggle.dataset.expanded = "true";
+    ancestor.toggle.textContent = "▾";
+  }
+
+  const panel = outlineOutput.closest(".outline-panel") as HTMLElement | null;
+  if (!panel) return;
+  const panelRect = panel.getBoundingClientRect();
+  const linkRect = link.getBoundingClientRect();
+  if (linkRect.top < panelRect.top + 8) {
+    panel.scrollTop += linkRect.top - panelRect.top - 8;
+  } else if (linkRect.bottom > panelRect.bottom - 8) {
+    panel.scrollTop += linkRect.bottom - panelRect.bottom + 8;
+  }
 }
 
 function renderOutline(outline: DocumentOutlineResult): void {
   outlineOutput.replaceChildren();
+  outlineTargets = new Set();
+  outlineLinkByTarget = new Map();
+  outlineAncestorsByTarget = new Map();
+  activeOutlineTarget = null;
   if (outline.entries.length === 0) {
     outlineOutput.append(documentCreate("span", "No headings"));
     return;
@@ -682,6 +792,7 @@ function renderOutline(outline: DocumentOutlineResult): void {
   renderOutlineTree(tree, outlineOutput);
   outlineCollapseToggle.dataset.collapsed = "false";
   outlineCollapseToggle.textContent = "Collapse all";
+  syncOutlineToReadingPosition();
 }
 
 async function loadAndRenderOutline(docId: string): Promise<void> {

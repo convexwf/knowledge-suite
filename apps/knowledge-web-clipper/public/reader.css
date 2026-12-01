@@ -1705,3 +1705,43 @@ h2 {
 :root[data-theme="dark"] .reader-content .math-display {
   color: var(--text-strong);
 }
+/* ---- Outline sync with the reader body ---- */
+
+.outline-link.outline-link-active {
+  background: var(--accent-primary-soft);
+  box-shadow: inset 3px 0 0 var(--accent-primary);
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+
+.outline-link.outline-link-active:hover {
+  background: var(--accent-primary-soft);
+}
+
+:root[data-theme="dark"] .outline-link.outline-link-active {
+  color: var(--accent-primary);
+}
+
+.reader-content .outline-target-flash {
+  animation: outline-target-flash 1.8s ease-out;
+  border-radius: var(--radius-sm);
+  box-shadow: -6px 0 0 var(--accent-primary-soft), 6px 0 0 var(--accent-primary-soft);
+}
+
+@keyframes outline-target-flash {
+  0%,
+  60% {
+    background-color: var(--accent-primary-soft);
+  }
+
+  100% {
+    background-color: transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reader-content .outline-target-flash {
+    animation: none;
+    background-color: var(--accent-primary-soft);
+  }
+}
