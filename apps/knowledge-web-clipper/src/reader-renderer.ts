@@ -32,12 +32,95 @@ export interface ReaderRenderDiagnostic {
 }
 
 type ReaderSection = KnowledgeDocument["sections"][number];
+type AssetLoadTask = () => Promise<void>;
+
+class LazyAssetQueue {
+  private readonly pending: AssetLoadTask[] = [];
+  private active = 0;
+  private scheduled = 0;
+  private disposed = false;
+  private readonly maxConcurrent = 3;
+  private readonly observer?: IntersectionObserver;
+  private idleWaiters: Array<() => void> = [];
+
+  constructor(private readonly context: ReaderRenderContext) {
+    if (typeof IntersectionObserver !== "undefined") {
+      this.observer = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          this.observer?.unobserve(entry.target);
+          const image = entry.target as HTMLImageElement;
+          const task = imageTasks.get(image);
+          if (task) this.enqueue(task);
+        }
+      }, { rootMargin: "900px 0px" });
+    }
+  }
+
+  observe(image: HTMLImageElement, task: AssetLoadTask): void {
+    imageTasks.set(image, task);
+    if (this.observer) this.observer.observe(image);
+    else {
+      this.scheduled += 1;
+      globalThis.setTimeout(() => {
+        this.scheduled -= 1;
+        if (!this.disposed) this.enqueue(task);
+        else this.resolveIfIdle();
+      }, 0);
+    }
+  }
+
+  get supportsIntersectionObserver(): boolean {
+    return Boolean(this.observer);
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.observer?.disconnect();
+    this.pending.length = 0;
+    this.resolveIfIdle();
+  }
+
+  waitForIdle(): Promise<void> {
+    if (this.pending.length === 0 && this.active === 0 && this.scheduled === 0) return Promise.resolve();
+    return new Promise((resolve) => this.idleWaiters.push(resolve));
+  }
+
+  private enqueue(task: AssetLoadTask): void {
+    this.pending.push(task);
+    this.pump();
+  }
+
+  private pump(): void {
+    while (this.active < this.maxConcurrent && this.pending.length > 0) {
+      const task = this.pending.shift();
+      if (!task) continue;
+      this.active += 1;
+      void task().finally(() => {
+        this.active -= 1;
+        if (this.pending.length > 0) this.pump();
+        else if (this.active === 0) this.resolveIfIdle();
+      });
+    }
+  }
+
+  private resolveIfIdle(): void {
+    if (this.pending.length !== 0 || this.active !== 0 || this.scheduled !== 0) return;
+    for (const resolve of this.idleWaiters.splice(0)) resolve();
+  }
+}
+
+const imageTasks = new WeakMap<HTMLImageElement, AssetLoadTask>();
+const assetQueues = new WeakMap<HTMLElement, LazyAssetQueue>();
 
 export async function renderDocument(
   documentModel: KnowledgeDocument,
   target: HTMLElement,
   context: ReaderRenderContext = {}
 ): Promise<void> {
+  assetQueues.get(target)?.dispose();
+  const assetQueue = new LazyAssetQueue(context);
+  assetQueues.set(target, assetQueue);
   target.replaceChildren();
   if (!hasLeadingTitleHeading(documentModel)) {
     target.append(headingNode(1, documentModel.meta.title, 0));
@@ -45,7 +128,7 @@ export async function renderDocument(
 
   let headingIndex = 1;
   for (const [sectionIndex, section] of documentModel.sections.entries()) {
-    const blocks = await renderSection(section, context, () => headingIndex++);
+    const blocks = await renderSection(section, context, assetQueue, () => headingIndex++);
     if (!section.section_id) {
       context.onDiagnostic?.({ kind: "missing_section_id", sectionIndex, sectionType: section.type });
     }
@@ -59,6 +142,7 @@ export async function renderDocument(
       target.append(block);
     }
   }
+  if (!assetQueue.supportsIntersectionObserver) await assetQueue.waitForIdle();
 }
 
 function hasLeadingTitleHeading(documentModel: KnowledgeDocument): boolean {
@@ -77,6 +161,7 @@ function normalizeHeadingTitle(value: string): string {
 async function renderSection(
   section: ReaderSection,
   context: ReaderRenderContext,
+  assetQueue: LazyAssetQueue,
   nextHeadingIndex: () => number
 ): Promise<HTMLElement[]> {
   switch (section.type) {
@@ -103,7 +188,7 @@ async function renderSection(
       for (const asset of section.assets ?? []) {
         const src = asset.path || asset.source_url;
         if (!src) continue;
-        blocks.push(await imageFigure(src, asset.alt || asset.caption || "", context));
+        blocks.push(imageFigure(src, asset.alt || asset.caption || "", context, assetQueue));
       }
       if (section.content) {
         blocks.push(...paragraphNodes(section.content));
@@ -182,29 +267,51 @@ function codeBlock(code: string, lang?: string): HTMLElement {
   return pre;
 }
 
-async function imageFigure(src: string, alt: string, context: ReaderRenderContext): Promise<HTMLElement> {
+function imageFigure(src: string, alt: string, context: ReaderRenderContext, queue: LazyAssetQueue): HTMLElement {
   const figure = document.createElement("figure");
   const image = document.createElement("img");
   image.alt = alt;
+  image.loading = "lazy";
+  image.decoding = "async";
+  image.className = "reader-image-pending";
   const assetId = assetIdFromSrc(src);
   if (assetId && context.resolveAsset) {
-    try {
-      const blobUrl = await context.resolveAsset(assetId);
-      context.registerObjectUrl?.(blobUrl);
-      image.src = blobUrl;
-    } catch {
-      image.alt = alt || `Missing asset ${assetId}`;
-    }
+    queue.observe(image, async () => {
+      try {
+        const blobUrl = await context.resolveAsset!(assetId);
+        if (!image.isConnected) {
+          URL.revokeObjectURL(blobUrl);
+          return;
+        }
+        context.registerObjectUrl?.(blobUrl);
+        image.src = blobUrl;
+        image.classList.remove("reader-image-pending");
+      } catch {
+        image.alt = alt || `Missing asset ${assetId}`;
+        image.classList.remove("reader-image-pending");
+      }
+    });
   } else if (context.resolveAssetUrl && isProtectedAssetUrl(src)) {
-    try {
-      const blobUrl = await context.resolveAssetUrl(src);
-      context.registerObjectUrl?.(blobUrl);
-      image.src = blobUrl;
-    } catch {
-      image.alt = alt || "Unable to load remote image";
-    }
+    queue.observe(image, async () => {
+      try {
+        const blobUrl = await context.resolveAssetUrl!(src);
+        if (!image.isConnected) {
+          URL.revokeObjectURL(blobUrl);
+          return;
+        }
+        context.registerObjectUrl?.(blobUrl);
+        image.src = blobUrl;
+        image.classList.remove("reader-image-pending");
+      } catch {
+        image.alt = alt || "Unable to load remote image";
+        image.classList.remove("reader-image-pending");
+      }
+    });
   } else if (isSafeUrl(src, "image")) {
     image.src = src;
+    image.classList.remove("reader-image-pending");
+  } else {
+    image.classList.remove("reader-image-pending");
   }
   figure.append(image);
   if (alt) {

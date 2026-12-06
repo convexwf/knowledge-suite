@@ -258,6 +258,12 @@ export interface KnowledgeItemDetailResult {
   collectionIds?: string[];
 }
 
+export interface ReaderBootstrapResult extends KnowledgeItemDetailResult {
+  documentId: string | null;
+  outline: DocumentOutlineResult | null;
+  annotations: Annotation[];
+}
+
 export interface ReadingProgressUpdateResult {
   itemId: string;
   progress: ReadingProgressSnapshot;

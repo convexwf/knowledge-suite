@@ -79,6 +79,9 @@ Switch to the **Saved** tab to browse all previously saved clips. Each clip
 shows title, URL, state (Parsed / Raw only), and timestamps. Use the
 **More** menu to copy Markdown, delete, or purge a clip.
 
+Reader/List caching, weak-network behavior, and cache limits are described in
+[docs/reader-weak-network.zh-CN.md](docs/reader-weak-network.zh-CN.md).
+
 ### Search Mode
 
 `KNOWLEDGE_SEARCH` controls the derived retrieval index:

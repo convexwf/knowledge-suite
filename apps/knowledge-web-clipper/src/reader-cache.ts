@@ -1,0 +1,241 @@
+import type { ExtensionSettings, ReaderBootstrapResult, ReadingProgressSnapshot } from "./types.js";
+
+const DATABASE_NAME = "knowledge-suite-reader-cache";
+const DATABASE_VERSION = 1;
+const LIST_STORE = "lists";
+const ITEM_STORE = "items";
+const PROGRESS_STORE = "progress";
+const ASSET_STORE = "assets";
+const MAX_LIST_SNAPSHOTS = 20;
+export const MAX_CACHED_READER_ITEMS = 10;
+const MAX_PROGRESS_SNAPSHOTS = 1000;
+const MAX_CACHED_ASSET_BYTES = 100 * 1024 * 1024;
+
+export interface CacheRecord<T> {
+  key: string;
+  value: T;
+  cachedAt: number;
+  lastAccessedAt: number;
+}
+
+export interface CachedReaderItem {
+  key: string;
+  bootstrap: ReaderBootstrapResult;
+  etag?: string;
+  markdown?: string;
+  cachedAt: number;
+  lastAccessedAt: number;
+}
+
+export interface CachedReadingProgress {
+  key: string;
+  progress: ReadingProgressSnapshot | null;
+  dirty: boolean;
+  savedAt: number;
+  lastAccessedAt: number;
+}
+
+interface CachedAsset {
+  key: string;
+  blob: Blob;
+  size: number;
+  lastAccessedAt: number;
+}
+
+let databasePromise: Promise<IDBDatabase> | undefined;
+
+export function getReaderCacheScope(settings: ExtensionSettings, category: string): string {
+  const profile = settings.profiles.find((candidate) => candidate.id === settings.activeProfileId);
+  const serverUrl = (profile?.serverUrl ?? settings.serverUrl).trim().replace(/\/+$/u, "");
+  return `${settings.activeProfileId}|${serverUrl}|${category}`;
+}
+
+export function getReaderItemCacheKey(scope: string, itemId: string): string {
+  return `${scope}|item|${itemId}`;
+}
+
+export function getReaderProgressCacheKey(scope: string, itemId: string): string {
+  return `${scope}|progress|${itemId}`;
+}
+
+export async function getCachedList<T>(key: string): Promise<CacheRecord<T> | undefined> {
+  return getAndTouch<CacheRecord<T>>(LIST_STORE, key);
+}
+
+export async function putCachedList<T>(key: string, value: T): Promise<void> {
+  await putLruRecord(LIST_STORE, {
+    key,
+    value,
+    cachedAt: Date.now(),
+    lastAccessedAt: Date.now()
+  }, MAX_LIST_SNAPSHOTS);
+}
+
+export async function getCachedReaderItem(key: string): Promise<CachedReaderItem | undefined> {
+  return getAndTouch<CachedReaderItem>(ITEM_STORE, key);
+}
+
+export async function putCachedReaderItem(entry: CachedReaderItem): Promise<void> {
+  await putLruRecord(ITEM_STORE, entry, MAX_CACHED_READER_ITEMS);
+}
+
+export async function getCachedProgress(key: string): Promise<CachedReadingProgress | undefined> {
+  return getAndTouch<CachedReadingProgress>(PROGRESS_STORE, key);
+}
+
+export async function putCachedProgress(entry: CachedReadingProgress): Promise<void> {
+  try {
+    const database = await openDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(PROGRESS_STORE, "readwrite");
+      const store = transaction.objectStore(PROGRESS_STORE);
+      const request = store.getAll() as IDBRequest<CachedReadingProgress[]>;
+      request.onsuccess = () => {
+        const records = new Map(request.result.map((record) => [record.key, record]));
+        records.set(entry.key, entry);
+        store.put(entry);
+        const clean = [...records.values()]
+          .filter((record) => !record.dirty)
+          .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
+        while (records.size > MAX_PROGRESS_SNAPSHOTS && clean.length > 0) {
+          const oldest = clean.shift();
+          if (!oldest) break;
+          records.delete(oldest.key);
+          store.delete(oldest.key);
+        }
+      };
+      request.onerror = () => reject(request.error ?? new Error("Could not read cached progress."));
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error ?? new Error("Could not store cached progress."));
+      transaction.onabort = () => reject(transaction.error ?? new Error("Cached progress transaction aborted."));
+    });
+  } catch {
+    // The server remains the durable source of truth when local storage is unavailable.
+  }
+}
+
+export async function getCachedAsset(key: string): Promise<Blob | undefined> {
+  try {
+    const record = await getAndTouch<CachedAsset>(ASSET_STORE, key);
+    return record?.blob;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function putCachedAsset(key: string, blob: Blob): Promise<void> {
+  if (blob.size <= 0 || blob.size > MAX_CACHED_ASSET_BYTES) return;
+  try {
+    const database = await openDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(ASSET_STORE, "readwrite");
+      const store = transaction.objectStore(ASSET_STORE);
+      const request = store.getAll() as IDBRequest<CachedAsset[]>;
+      request.onsuccess = () => {
+        const records = new Map(request.result.map((record) => [record.key, record]));
+        const next: CachedAsset = { key, blob, size: blob.size, lastAccessedAt: Date.now() };
+        records.set(key, next);
+        store.put(next);
+        let total = [...records.values()].reduce((sum, record) => sum + record.size, 0);
+        const oldestFirst = [...records.values()].sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
+        for (const record of oldestFirst) {
+          if (total <= MAX_CACHED_ASSET_BYTES) break;
+          records.delete(record.key);
+          store.delete(record.key);
+          total -= record.size;
+        }
+      };
+      request.onerror = () => reject(request.error ?? new Error("Could not read cached assets."));
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error ?? new Error("Could not store cached asset."));
+      transaction.onabort = () => reject(transaction.error ?? new Error("Cached asset transaction aborted."));
+    });
+  } catch {
+    // Asset caching is optional; render the fetched Blob even when IndexedDB is full.
+  }
+}
+
+async function getAndTouch<T extends { key: string; lastAccessedAt: number }>(
+  storeName: string,
+  key: string
+): Promise<T | undefined> {
+  try {
+    const database = await openDatabase();
+    return await new Promise<T | undefined>((resolve, reject) => {
+      const transaction = database.transaction(storeName, "readwrite");
+      const store = transaction.objectStore(storeName);
+      const request = store.get(key) as IDBRequest<T | undefined>;
+      let result: T | undefined;
+      request.onsuccess = () => {
+        result = request.result;
+        if (result) {
+          result.lastAccessedAt = Date.now();
+          store.put(result);
+        }
+      };
+      request.onerror = () => reject(request.error ?? new Error("Could not read cache entry."));
+      transaction.oncomplete = () => resolve(result);
+      transaction.onerror = () => reject(transaction.error ?? new Error("Cache read transaction failed."));
+      transaction.onabort = () => reject(transaction.error ?? new Error("Cache read transaction aborted."));
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+async function putLruRecord<T extends { key: string; lastAccessedAt: number }>(
+  storeName: string,
+  entry: T,
+  limit: number
+): Promise<void> {
+  try {
+    const database = await openDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(storeName, "readwrite");
+      const store = transaction.objectStore(storeName);
+      const request = store.getAll() as IDBRequest<T[]>;
+      request.onsuccess = () => {
+        const entries = new Map(request.result.map((record) => [record.key, record]));
+        entries.set(entry.key, entry);
+        store.put(entry);
+        const oldestFirst = [...entries.values()].sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
+        while (oldestFirst.length > limit) {
+          const oldest = oldestFirst.shift();
+          if (oldest) store.delete(oldest.key);
+        }
+      };
+      request.onerror = () => reject(request.error ?? new Error("Could not read cache entries."));
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error ?? new Error("Could not store cache entry."));
+      transaction.onabort = () => reject(transaction.error ?? new Error("Cache write transaction aborted."));
+    });
+  } catch {
+    // Cache writes must never block normal List or Reader use.
+  }
+}
+
+function openDatabase(): Promise<IDBDatabase> {
+  if (databasePromise) return databasePromise;
+  databasePromise = new Promise<IDBDatabase>((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+      reject(new Error("IndexedDB is unavailable."));
+      return;
+    }
+    const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
+    request.onupgradeneeded = () => {
+      const database = request.result;
+      for (const storeName of [LIST_STORE, ITEM_STORE, PROGRESS_STORE, ASSET_STORE]) {
+        if (!database.objectStoreNames.contains(storeName)) {
+          database.createObjectStore(storeName, { keyPath: "key" });
+        }
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("Could not open Reader cache."));
+    request.onblocked = () => reject(new Error("Reader cache upgrade was blocked."));
+  }).catch((error: unknown) => {
+    databasePromise = undefined;
+    throw error;
+  });
+  return databasePromise;
+}

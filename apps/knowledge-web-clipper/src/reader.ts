@@ -9,11 +9,24 @@ import { bindThemeModePreference } from "./theme.js";
 import { hasServerProfileChange, renderServerProfileOptions } from "./server-profiles.js";
 import { openKnowledgePage } from "./tabs.js";
 import {
+  CachedReadingProgress,
+  getCachedAsset,
+  getCachedProgress,
+  getCachedReaderItem,
+  getReaderCacheScope,
+  getReaderItemCacheKey,
+  getReaderProgressCacheKey,
+  putCachedAsset,
+  putCachedProgress,
+  putCachedReaderItem
+} from "./reader-cache.js";
+import {
   Annotation,
   DocumentOutlineEntry,
   DocumentOutlineResult,
   KnowledgeDocument,
   KnowledgeItem,
+  ReaderBootstrapResult,
   ReadingProgressSnapshot,
   RawDoc,
   SummaryAnnotation
@@ -25,7 +38,8 @@ const metaOutput = mustGet<HTMLElement>("reader-meta");
 const contentOutput = mustGet<HTMLElement>("reader-content");
 const toastOutput = mustGet<HTMLElement>("reader-toast");
 const outlineOutput = mustGet<HTMLElement>("outline-list");
-const copyButton = mustGet<HTMLButtonElement>("copy-markdown");
+const exportButton = mustGet<HTMLButtonElement>("export-markdown");
+const readerCacheStatus = mustGet<HTMLElement>("reader-cache-status");
 const reparseButton = mustGet<HTMLButtonElement>("reparse-item");
 const backButton = mustGet<HTMLButtonElement>("back-to-items");
 const bottomBackButton = mustGet<HTMLButtonElement>("back-to-items-bottom");
@@ -66,8 +80,22 @@ let currentMarkdown = "";
 let currentDocument: KnowledgeDocument | undefined;
 let currentItem: KnowledgeItem | undefined;
 let currentRawdoc: RawDoc | undefined;
+let currentReaderBootstrap: ReaderBootstrapResult | undefined;
 let currentAnnotations: Annotation[] = [];
 let currentDocId = "";
+let currentReaderCacheScope = "";
+let currentReaderCacheKey = "";
+let currentProgressCacheKey = "";
+let lastLocalReadingSectionId: string | null = null;
+let pendingReadingProgress: { itemId: string; sectionId: string | null } | undefined;
+let progressRetryTimer: number | undefined;
+let progressRetryDelayMs = 2000;
+let progressSyncInFlight = false;
+let progressRetryNoticeShown = false;
+let readerUserInteracted = false;
+let collectionIdsForCurrentItem: string[] = [];
+let readerLoadGeneration = 0;
+let readerStatusTimer: number | undefined;
 let collectionNavData: {
   previous: { itemId: string; title?: string; normalizedUrl?: string } | null;
   next: { itemId: string; title?: string; normalizedUrl?: string } | null;
@@ -124,6 +152,16 @@ globalThis.addEventListener("scroll", () => {
   scheduleOutlineSync();
 }, { passive: true });
 
+for (const eventName of ["wheel", "touchstart", "pointerdown", "keydown"] as const) {
+  globalThis.addEventListener(eventName, () => {
+    readerUserInteracted = true;
+  }, { passive: true });
+}
+
+globalThis.addEventListener("online", () => {
+  if (pendingReadingProgress) void syncPendingReadingProgress();
+});
+
 outlineCollapseToggle.addEventListener("click", () => {
   const collapsed = outlineCollapseToggle.dataset.collapsed === "true";
   outlineCollapseToggle.dataset.collapsed = collapsed ? "false" : "true";
@@ -158,18 +196,7 @@ annotationPanelToggle.addEventListener("click", () => {
 prevInCollectionBtn.addEventListener("click", () => navigateInCollection("prev"));
 nextInCollectionBtn.addEventListener("click", () => navigateInCollection("next"));
 
-copyButton.addEventListener("click", async () => {
-  if (!currentMarkdown) {
-    return;
-  }
-  const text = buildExportMarkdown(currentMarkdown, currentAnnotations);
-  await navigator.clipboard.writeText(text);
-  const previous = copyButton.textContent;
-  copyButton.textContent = "Copied";
-  globalThis.setTimeout(() => {
-    copyButton.textContent = previous;
-  }, 1200);
-});
+exportButton.addEventListener("click", () => { void exportCurrentMarkdown(); });
 
 reparseButton.addEventListener("click", () => {
   if (itemId) {
@@ -260,56 +287,199 @@ async function reloadServerProfile(): Promise<void> {
 }
 
 async function loadReader(): Promise<void> {
+  const generation = ++readerLoadGeneration;
   readingProgressReady = false;
   showReaderPlaceholder("Loading document...");
   reparseButton.disabled = !itemId;
   aiSummarizeBtn.disabled = true;
+  exportButton.disabled = true;
   try {
-    if (itemId) {
-      const detail = await client.item(itemId);
-      currentItem = detail.item;
-      currentItemId = detail.item.itemId;
-      const readingProgress = detail.item.readingProgress ?? null;
-      lastPersistedReadingSectionId = readingProgress?.sectionId ?? null;
-      readingProgressRevision = readingProgress?.revision ?? 0;
-      currentRawdoc = detail.rawdoc;
-      currentDocument = detail.document;
-      reparseButton.disabled = detail.item.sourceType !== "epub" && detail.item.sourceType !== "markdown";
-      reparseButton.textContent = isGitHubRawdoc(currentRawdoc) ? "Refresh" : "Reparse";
-      setRefreshUpdateAvailable(false);
-      const loadedRawdoc = currentRawdoc;
-      if (loadedRawdoc && isGitHubRawdoc(loadedRawdoc)) {
-        void checkGitHubUpdateAvailability(currentItemId, loadedRawdoc);
-      }
-      if (!currentDocument && detail.item.activeDocId) {
-        currentDocument = await client.document(detail.item.activeDocId);
-      }
-      currentMarkdown = detail.item.activeDocId ? await client.documentMarkdown(detail.item.activeDocId) : "";
-    } else {
+    if (!itemId) {
       showReaderPlaceholder("Open the reader from a saved item.");
-      copyButton.disabled = true;
+      exportButton.disabled = true;
       return;
     }
 
-    if (!currentDocument) {
-      renderMetadata(currentItem, undefined, currentRawdoc);
-      showReaderPlaceholder("This item has no parsed document yet. Reparse it from this page or the item list.");
-      copyButton.disabled = true;
+    currentReaderCacheScope = getReaderCacheScope(settings, category);
+    currentReaderCacheKey = getReaderItemCacheKey(currentReaderCacheScope, itemId);
+    currentProgressCacheKey = getReaderProgressCacheKey(currentReaderCacheScope, itemId);
+    const [cachedItem, cachedProgress] = await Promise.all([
+      getCachedReaderItem(currentReaderCacheKey),
+      getCachedProgress(currentProgressCacheKey)
+    ]);
+    if (generation !== readerLoadGeneration) return;
+
+    if (cachedItem) {
+      currentMarkdown = cachedItem.markdown ?? "";
+      const displayProgress = preferredProgress(cachedItem.bootstrap, cachedProgress);
+      await applyReaderBootstrap(cachedItem.bootstrap, displayProgress, displayProgress?.sectionId ?? undefined);
+      if (generation !== readerLoadGeneration) return;
+      if (cachedProgress?.dirty) {
+        pendingReadingProgress = { itemId, sectionId: cachedProgress.progress?.sectionId ?? null };
+        void syncPendingReadingProgress();
+      }
+      showReaderCacheStatus("Showing saved copy · checking for updates…");
+      void revalidateReaderBootstrap(cachedItem, generation);
       return;
     }
 
-    renderMetadata(currentItem, currentDocument, currentRawdoc);
-    await renderReaderDocument(currentDocument, currentItem?.readingProgress?.sectionId ?? undefined);
-    await loadAndRenderOutline(currentDocId);
-    copyButton.disabled = !currentMarkdown;
-
-    aiSummarizeBtn.disabled = false;
-    await loadAndApplyAnnotations();
-    await loadCollectionContext();
+    showReaderCacheStatus("Connecting to library…");
+    const response = await client.readerBootstrap(itemId);
+    if (generation !== readerLoadGeneration) return;
+    if (!response.data) throw new Error("Reader bootstrap returned no document data.");
+    currentMarkdown = "";
+    const progress = await getCachedProgress(currentProgressCacheKey);
+    const displayProgress = preferredProgress(response.data, progress);
+    await putCachedReaderItem({
+      key: currentReaderCacheKey,
+      bootstrap: response.data,
+      etag: response.etag,
+      cachedAt: Date.now(),
+      lastAccessedAt: Date.now()
+    });
+    if (!progress?.dirty) await cacheCleanProgress(response.data.item.readingProgress ?? null);
+    await applyReaderBootstrap(response.data, displayProgress, displayProgress?.sectionId ?? undefined);
+    if (generation !== readerLoadGeneration) return;
+    showReaderCacheStatus("");
+    if (progress?.dirty) {
+      pendingReadingProgress = { itemId, sectionId: progress.progress?.sectionId ?? null };
+      void syncPendingReadingProgress();
+    }
   } catch (error) {
+    if (generation !== readerLoadGeneration) return;
     readingProgressReady = false;
     showReaderPlaceholder(error instanceof Error ? error.message : String(error));
-    copyButton.disabled = true;
+    showReaderCacheStatus("Could not load this item.");
+    exportButton.disabled = true;
+  }
+}
+
+function preferredProgress(
+  bootstrap: ReaderBootstrapResult,
+  cached: CachedReadingProgress | undefined
+): ReadingProgressSnapshot | null {
+  const remote = bootstrap.item.readingProgress ?? null;
+  if (!cached) return remote;
+  if (cached.dirty) return cached.progress;
+  if (!cached.progress) return remote;
+  return cached.progress.revision > (remote?.revision ?? 0) ? cached.progress : remote;
+}
+
+async function cacheCleanProgress(progress: ReadingProgressSnapshot | null): Promise<void> {
+  if (!currentProgressCacheKey) return;
+  await putCachedProgress({
+    key: currentProgressCacheKey,
+    progress,
+    dirty: false,
+    savedAt: Date.now(),
+    lastAccessedAt: Date.now()
+  });
+}
+
+async function revalidateReaderBootstrap(
+  cachedItem: NonNullable<Awaited<ReturnType<typeof getCachedReaderItem>>>,
+  generation: number
+): Promise<void> {
+  try {
+    const response = await client.readerBootstrap(currentItemId, cachedItem.etag);
+    if (generation !== readerLoadGeneration) return;
+    if (response.notModified) {
+      await putCachedReaderItem({
+        ...cachedItem,
+        cachedAt: Date.now(),
+        lastAccessedAt: Date.now(),
+        etag: response.etag ?? cachedItem.etag
+      });
+      showReaderCacheStatus("");
+      return;
+    }
+    if (!response.data) return;
+    const localProgress = await getCachedProgress(currentProgressCacheKey);
+    const progress = preferredProgress(response.data, localProgress);
+    const nextDocId = response.data.documentId ?? response.data.document?.doc_id ?? "";
+    const markdown = nextDocId === (cachedItem.bootstrap.documentId ?? cachedItem.bootstrap.document?.doc_id)
+      ? cachedItem.markdown
+      : undefined;
+    const previousDocId = currentDocId;
+    const previousScrollTop = readerUserInteracted ? globalThis.scrollY : undefined;
+    await putCachedReaderItem({
+      key: currentReaderCacheKey,
+      bootstrap: response.data,
+      etag: response.etag,
+      markdown,
+      cachedAt: Date.now(),
+      lastAccessedAt: Date.now()
+    });
+    if (!localProgress?.dirty) await cacheCleanProgress(response.data.item.readingProgress ?? null);
+    const restoreSection = readerUserInteracted
+      ? currentVisibleSectionId() ?? lastLocalReadingSectionId ?? undefined
+      : progress?.sectionId ?? undefined;
+    currentMarkdown = markdown ?? "";
+    await applyReaderBootstrap(response.data, progress, restoreSection);
+    if (previousScrollTop !== undefined && previousDocId === nextDocId) {
+      globalThis.scrollTo({ top: previousScrollTop, behavior: "instant" });
+    }
+    if (generation === readerLoadGeneration) showReaderCacheStatus("");
+  } catch (error) {
+    if (generation !== readerLoadGeneration) return;
+    console.warn("[Reader] background refresh failed", error);
+    showReaderCacheStatus("Offline · showing saved copy");
+  }
+}
+
+async function applyReaderBootstrap(
+  bootstrap: ReaderBootstrapResult,
+  displayProgress: ReadingProgressSnapshot | null,
+  restoreSectionId?: string
+): Promise<void> {
+  currentReaderBootstrap = bootstrap;
+  currentItem = bootstrap.item;
+  currentItemId = bootstrap.item.itemId;
+  currentRawdoc = bootstrap.rawdoc;
+  currentDocument = bootstrap.document;
+  currentDocId = bootstrap.documentId ?? bootstrap.document?.doc_id ?? "";
+  collectionIdsForCurrentItem = bootstrap.collectionIds ?? [];
+  currentItem.readingProgress = displayProgress;
+  lastPersistedReadingSectionId = bootstrap.item.readingProgress?.sectionId ?? null;
+  readingProgressRevision = bootstrap.item.readingProgress?.revision ?? 0;
+  lastLocalReadingSectionId = displayProgress?.sectionId ?? null;
+  reparseButton.disabled = currentItem.sourceType !== "epub" && currentItem.sourceType !== "markdown";
+  reparseButton.textContent = isGitHubRawdoc(currentRawdoc) ? "Refresh" : "Reparse";
+  setRefreshUpdateAvailable(false);
+  if (currentRawdoc && isGitHubRawdoc(currentRawdoc)) {
+    void checkGitHubUpdateAvailability(currentItemId, currentRawdoc);
+  }
+
+  if (!currentDocument) {
+    renderMetadata(currentItem, undefined, currentRawdoc);
+    showReaderPlaceholder("This item has no parsed document yet. Reparse it from this page or the item list.");
+    exportButton.disabled = true;
+    aiSummarizeBtn.disabled = true;
+    if (bootstrap.outline) renderOutline(bootstrap.outline);
+    currentAnnotations = [];
+    return;
+  }
+
+  renderMetadata(currentItem, currentDocument, currentRawdoc);
+  await renderReaderDocument(currentDocument, restoreSectionId);
+  if (bootstrap.outline) renderOutline(bootstrap.outline);
+  else outlineOutput.replaceChildren(documentCreate("span", "No outline available"));
+  applyAnnotations(bootstrap.annotations ?? []);
+  exportButton.disabled = false;
+  aiSummarizeBtn.disabled = false;
+  void loadCollectionContext(collectionIdsForCurrentItem);
+}
+
+function showReaderCacheStatus(message: string): void {
+  if (readerStatusTimer !== undefined) globalThis.clearTimeout(readerStatusTimer);
+  readerCacheStatus.textContent = message;
+  readerCacheStatus.hidden = !message;
+  if (message === "") return;
+  if (message.startsWith("Showing saved copy") || message === "Offline · showing saved copy") {
+    readerStatusTimer = globalThis.setTimeout(() => {
+      readerCacheStatus.hidden = true;
+      readerStatusTimer = undefined;
+    }, message.startsWith("Showing saved copy") ? 5000 : 8000);
   }
 }
 
@@ -319,9 +489,18 @@ async function renderReaderDocument(documentModel: KnowledgeDocument, restoreSec
     globalThis.clearTimeout(readingProgressTimer);
     readingProgressTimer = undefined;
   }
+  for (const url of objectUrls) URL.revokeObjectURL(url);
+  objectUrls.clear();
 
   await renderDocument(documentModel, contentOutput, {
-    resolveAsset: (assetId) => client.assetBlobUrl(assetId),
+    resolveAsset: async (assetId) => {
+      const cacheKey = `${currentReaderCacheScope}|asset|${assetId}`;
+      const cached = await getCachedAsset(cacheKey);
+      if (cached) return URL.createObjectURL(cached);
+      const blob = await loadAssetWithRetry(assetId);
+      void putCachedAsset(cacheKey, blob);
+      return URL.createObjectURL(blob);
+    },
     resolveAssetUrl: (sourceUrl) => client.githubAssetBlobUrl(sourceUrl),
     registerObjectUrl: (url) => objectUrls.add(url),
     onDiagnostic: (diagnostic) => console.warn("[Reader] section diagnostic", diagnostic)
@@ -351,48 +530,132 @@ async function renderReaderDocument(documentModel: KnowledgeDocument, restoreSec
   readingProgressReady = true;
 }
 
+async function loadAssetWithRetry(assetId: string): Promise<Blob> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await client.assetBlob(assetId);
+    } catch (error) {
+      lastError = error;
+      if (attempt < 2) await new Promise((resolve) => globalThis.setTimeout(resolve, 700 * (attempt + 1)));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Could not load image asset.");
+}
+
 function scheduleReadingProgressSave(): void {
-  if (!readingProgressReady || !currentItemId) return;
+  if (!readingProgressReady || !currentItemId || !readerUserInteracted) return;
   if (readingProgressTimer !== undefined) globalThis.clearTimeout(readingProgressTimer);
   readingProgressTimer = globalThis.setTimeout(() => {
     readingProgressTimer = undefined;
     const sectionId = currentVisibleSectionId();
-    if (!sectionId || sectionId === lastPersistedReadingSectionId) return;
+    if (sectionId === lastLocalReadingSectionId) return;
     void persistReadingProgress(sectionId);
   }, 500);
 }
 
 function persistReadingProgress(sectionId: string | null): Promise<void> {
   const itemId = currentItemId;
+  if (!itemId || itemId !== currentItemId || sectionId === lastLocalReadingSectionId) return Promise.resolve();
+  lastLocalReadingSectionId = sectionId;
+  pendingReadingProgress = { itemId, sectionId };
+  const progress: ReadingProgressSnapshot = {
+    schemaVersion: 1,
+    sectionId,
+    updatedAt: new Date().toISOString(),
+    revision: readingProgressRevision
+  };
+  if (currentItem?.itemId === itemId) currentItem.readingProgress = progress;
+  const localRecord: CachedReadingProgress = {
+    key: currentProgressCacheKey,
+    progress,
+    dirty: true,
+    savedAt: Date.now(),
+    lastAccessedAt: Date.now()
+  };
   readingProgressWriteQueue = readingProgressWriteQueue.then(async () => {
-    if (!itemId || itemId !== currentItemId || sectionId === lastPersistedReadingSectionId) return;
+    await putCachedProgress(localRecord);
+    if (pendingReadingProgress?.itemId === itemId && pendingReadingProgress.sectionId === sectionId) {
+      await syncPendingReadingProgress();
+    }
+  });
+  return readingProgressWriteQueue;
+}
+
+async function syncPendingReadingProgress(): Promise<void> {
+  if (progressSyncInFlight || !pendingReadingProgress || !currentProgressCacheKey) return;
+  if (!navigator.onLine) {
+    if (!progressRetryNoticeShown) {
+      showReaderCacheStatus("Reading position saved on this device · sync pending");
+      progressRetryNoticeShown = true;
+    }
+    scheduleProgressRetry();
+    return;
+  }
+  progressSyncInFlight = true;
+  try {
     let expectedRevision = readingProgressRevision;
     for (let attempt = 0; attempt < 3; attempt += 1) {
+      const pending: { itemId: string; sectionId: string | null } | undefined = pendingReadingProgress;
+      if (!pending || pending.itemId !== currentItemId) return;
       try {
-        const result = await client.updateReadingProgress(itemId, sectionId, expectedRevision);
-        applyReadingProgressSnapshot(itemId, result.progress);
-        return;
-      } catch (error) {
-        if (!(error instanceof ReadingProgressConflictError)) {
-          console.warn("[Reader] could not save reading progress", error);
-          showToast("Could not save reading progress.", "warning");
+        const result = await client.updateReadingProgress(pending.itemId, pending.sectionId, expectedRevision);
+        readingProgressRevision = result.progress.revision;
+        lastPersistedReadingSectionId = result.progress.sectionId;
+        const activeItem = currentItem;
+        if (activeItem?.itemId === pending.itemId) activeItem.readingProgress = result.progress;
+        const queuedProgress = pendingReadingProgress;
+        if (queuedProgress?.itemId === pending.itemId && queuedProgress.sectionId === pending.sectionId) {
+          lastLocalReadingSectionId = pending.sectionId;
+          pendingReadingProgress = undefined;
+          progressRetryDelayMs = 2000;
+          progressRetryNoticeShown = false;
+          if (progressRetryTimer !== undefined) {
+            globalThis.clearTimeout(progressRetryTimer);
+            progressRetryTimer = undefined;
+          }
+          await cacheCleanProgress(result.progress);
+          showReaderCacheStatus("");
           return;
         }
+        expectedRevision = result.progress.revision;
+      } catch (error) {
+        if (!(error instanceof ReadingProgressConflictError)) throw error;
 
         const remote = error.currentProgress;
+        const latestQueuedProgress = pendingReadingProgress;
+        if (latestQueuedProgress?.itemId === pending.itemId && latestQueuedProgress.sectionId !== pending.sectionId) {
+          expectedRevision = remote?.revision ?? 0;
+          continue;
+        }
         const remoteSectionId = remote?.sectionId ?? null;
-        if (remoteSectionId === sectionId) {
-          applyReadingProgressSnapshot(itemId, remote);
+        if (remoteSectionId === pending.sectionId) {
+          applyReadingProgressSnapshot(pending.itemId, remote);
+          pendingReadingProgress = undefined;
+          progressRetryNoticeShown = false;
+          if (progressRetryTimer !== undefined) {
+            globalThis.clearTimeout(progressRetryTimer);
+            progressRetryTimer = undefined;
+          }
+          await cacheCleanProgress(remote);
           return;
         }
 
-        const localDescription = sectionId ?? "the start of this document";
+        const localDescription = pending.sectionId ?? "the start of this document";
         const remoteDescription = remoteSectionId ?? "the start of this document";
         const keepLocal = globalThis.confirm(
           `Reading progress changed on another device.\n\nThis device: ${localDescription}\nServer: ${remoteDescription}\n\nKeep this device's position?`
         );
         if (!keepLocal) {
-          applyReadingProgressSnapshot(itemId, remote);
+          applyReadingProgressSnapshot(pending.itemId, remote);
+          pendingReadingProgress = undefined;
+          lastLocalReadingSectionId = remoteSectionId;
+          progressRetryNoticeShown = false;
+          if (progressRetryTimer !== undefined) {
+            globalThis.clearTimeout(progressRetryTimer);
+            progressRetryTimer = undefined;
+          }
+          await cacheCleanProgress(remote);
           if (remoteSectionId) {
             const target = sectionElementIndex.get(remoteSectionId);
             if (target) {
@@ -410,9 +673,27 @@ function persistReadingProgress(sectionId: string | null): Promise<void> {
         expectedRevision = remote?.revision ?? 0;
       }
     }
-    showToast("Reading progress changed repeatedly. Scroll again to retry.", "warning");
-  });
-  return readingProgressWriteQueue;
+    scheduleProgressRetry();
+  } catch (error) {
+    console.warn("[Reader] could not sync reading progress", error);
+    if (!progressRetryNoticeShown) {
+      showReaderCacheStatus("Reading position saved on this device · sync pending");
+      progressRetryNoticeShown = true;
+    }
+    scheduleProgressRetry();
+  } finally {
+    progressSyncInFlight = false;
+  }
+}
+
+function scheduleProgressRetry(): void {
+  if (progressRetryTimer !== undefined || !pendingReadingProgress) return;
+  const delay = progressRetryDelayMs;
+  progressRetryDelayMs = Math.min(progressRetryDelayMs * 2, 60_000);
+  progressRetryTimer = globalThis.setTimeout(() => {
+    progressRetryTimer = undefined;
+    void syncPendingReadingProgress();
+  }, delay);
 }
 
 function applyReadingProgressSnapshot(itemId: string, progress: ReadingProgressSnapshot | null): void {
@@ -439,7 +720,7 @@ async function reparseCurrentItem(value: string): Promise<void> {
     readingProgressRevision = readingProgress?.revision ?? 0;
     await renderReaderDocument(currentDocument, sectionToRestore ?? undefined);
     await loadAndRenderOutline(currentDocId);
-    copyButton.disabled = false;
+    exportButton.disabled = false;
 
     aiSummarizeBtn.disabled = false;
     await loadAndApplyAnnotations();
@@ -450,7 +731,7 @@ async function reparseCurrentItem(value: string): Promise<void> {
       showAnnotationOrphanWarning(warnings);
     }
     showToast("Item reparsed.", "success");
-    await loadCollectionContext();
+    await loadCollectionContext(collectionIdsForCurrentItem);
   } catch (error) {
     showToast(error instanceof Error ? error.message : String(error), "danger");
   } finally {
@@ -490,11 +771,11 @@ async function refreshCurrentItem(value: string): Promise<void> {
     readingProgressRevision = readingProgress?.revision ?? 0;
     await renderReaderDocument(currentDocument, sectionToRestore ?? undefined);
     await loadAndRenderOutline(currentDocId);
-    copyButton.disabled = !currentMarkdown;
+    exportButton.disabled = !currentDocument;
     aiSummarizeBtn.disabled = false;
     await loadAndApplyAnnotations();
     showToast(`GitHub Markdown refreshed${result.commitSha ? ` to ${result.commitSha.slice(0, 8)}` : ""}.`, "success");
-    await loadCollectionContext();
+    await loadCollectionContext(collectionIdsForCurrentItem);
   } catch (error) {
     showToast(error instanceof Error ? error.message : String(error), "danger");
   } finally {
@@ -863,15 +1144,19 @@ async function loadAndApplyAnnotations(): Promise<void> {
   if (!currentDocId) return;
   try {
     const result = await client.itemAnnotations(currentItemId);
-    currentAnnotations = result.annotations.filter((a) => !a.orphaned);
-    readerAnnotationCountOutput.textContent = String(currentAnnotations.length);
-    applyHighlightOverlays(contentOutput, currentAnnotations);
-    applySummaryIndicators();
-    renderAnnotationSidebar();
+    applyAnnotations(result.annotations);
   } catch {
     currentAnnotations = [];
     readerAnnotationCountOutput.textContent = "0";
   }
+}
+
+function applyAnnotations(annotations: Annotation[]): void {
+  currentAnnotations = annotations.filter((annotation) => !annotation.orphaned);
+  readerAnnotationCountOutput.textContent = String(currentAnnotations.length);
+  applyHighlightOverlays(contentOutput, currentAnnotations);
+  applySummaryIndicators();
+  renderAnnotationSidebar();
 }
 
 function openAIDialog(): void {
@@ -1700,15 +1985,86 @@ function buildExportMarkdown(markdown: string, annotations: Annotation[]): strin
   return parts.join("\n");
 }
 
-async function loadCollectionContext(): Promise<void> {
+async function exportCurrentMarkdown(): Promise<void> {
+  const docId = currentDocId;
+  if (!docId || !currentDocument || exportButton.disabled || exportButton.classList.contains("is-loading")) return;
+  exportButton.disabled = true;
+  exportButton.classList.add("is-loading");
+  exportButton.setAttribute("aria-busy", "true");
+  exportButton.textContent = "正在获取 Markdown…";
   try {
-    let collectionIds: string[] = [];
+    if (!currentMarkdown) {
+      currentMarkdown = await fetchMarkdownWithRetry(docId);
+      if (docId !== currentDocId) return;
+      const cached = await getCachedReaderItem(currentReaderCacheKey);
+      if (cached) {
+        await putCachedReaderItem({
+          ...cached,
+          markdown: currentMarkdown,
+          cachedAt: Date.now(),
+          lastAccessedAt: Date.now()
+        });
+      } else if (currentReaderBootstrap) {
+        await putCachedReaderItem({
+          key: currentReaderCacheKey,
+          bootstrap: currentReaderBootstrap,
+          markdown: currentMarkdown,
+          cachedAt: Date.now(),
+          lastAccessedAt: Date.now()
+        });
+      }
+    }
+    const exportText = buildExportMarkdown(currentMarkdown, currentAnnotations);
+    if (docId !== currentDocId) return;
+    const blobUrl = URL.createObjectURL(new Blob([exportText], { type: "text/markdown;charset=utf-8" }));
+    objectUrls.add(blobUrl);
+    const link = document.createElement("a");
+    link.href = blobUrl;
+    link.download = `${safeMarkdownFilename(currentDocument.meta.title || currentItem?.title || "knowledge")}.md`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    globalThis.setTimeout(() => {
+      URL.revokeObjectURL(blobUrl);
+      objectUrls.delete(blobUrl);
+    }, 5000);
+    showToast("Markdown exported.", "success");
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error), "danger");
+  } finally {
+    exportButton.disabled = !currentDocument;
+    exportButton.classList.remove("is-loading");
+    exportButton.removeAttribute("aria-busy");
+    exportButton.textContent = "导出 Markdown";
+  }
+}
+
+async function fetchMarkdownWithRetry(docId: string): Promise<string> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await client.documentMarkdown(docId);
+    } catch (error) {
+      lastError = error;
+      const statusCode = error instanceof Error ? Number(/^\s*(\d{3})/u.exec(error.message)?.[1]) : 0;
+      if ((statusCode >= 400 && statusCode < 500 && statusCode !== 429) || attempt === 2) break;
+      await new Promise((resolve) => globalThis.setTimeout(resolve, 700 * (attempt + 1)));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Could not export Markdown.");
+}
+
+function safeMarkdownFilename(value: string): string {
+  const safe = value.replace(/[<>:"/\\|?*\u0000-\u001f]/gu, " ").replace(/\s+/gu, " ").trim();
+  return (safe || "knowledge").slice(0, 120);
+}
+
+async function loadCollectionContext(collectionIds: string[] = collectionIdsForCurrentItem): Promise<void> {
+  try {
+    collectionIds = [...collectionIds];
     let collectionLinks: Array<{ collectionId: string; title: string }> = [];
 
-    if (currentItem?.itemId) {
-      const detail = await client.item(currentItem.itemId);
-      collectionIds = detail.collectionIds ?? [];
-    } else {
+    if (!currentItem?.itemId) {
       readerCollectionOutput.textContent = "-";
       setCollectionNavigation(null);
       return;

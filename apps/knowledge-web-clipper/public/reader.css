@@ -374,6 +374,35 @@ h2 {
   max-width: 100%;
 }
 
+.reader-content img.reader-image-pending {
+  background: #eef2f7;
+  min-height: 64px;
+  object-fit: contain;
+}
+
+#export-markdown.is-loading::before {
+  animation: export-spin 800ms linear infinite;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  content: "";
+  display: inline-block;
+  height: 0.75em;
+  margin-right: 7px;
+  vertical-align: -1px;
+  width: 0.75em;
+}
+
+.reader-cache-status {
+  color: #65748a;
+  font-size: 12px;
+  margin: 4px 0 0;
+}
+
+@keyframes export-spin {
+  to { transform: rotate(360deg); }
+}
+
 .reader-content figure {
   display: grid;
   gap: 8px;
