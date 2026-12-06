@@ -229,6 +229,30 @@ Open the extension options page (`chrome://extensions` → **Details** →
 
 ## Server Management
 
+The optional `vps-tunnel` Compose profile keeps a restricted SSH reverse
+tunnel open from the local Knowledge Suite to `vps-main`. The sidecar restarts
+after dropped SSH connections and Docker restarts. To enable it, set
+`COMPOSE_PROFILES=vps-tunnel` in `.env`, then run:
+
+```bash
+docker compose up -d --build knowledge-vps-tunnel
+```
+
+The sidecar reads the dedicated key from
+`%USERPROFILE%\.ssh\knowledge-suite-vps-tunnel` and the pinned VPS host key
+from `%USERPROFILE%\.ssh\known_hosts`. To disable it, remove
+`vps-tunnel` from `COMPOSE_PROFILES`, then stop the sidecar:
+
+```bash
+docker compose --profile vps-tunnel stop knowledge-vps-tunnel
+```
+
+The local computer must remain on and connected for the public endpoint to
+serve requests.
+
+See the [vps-main reverse tunnel guide](docs/vps-main-tunnel.zh-CN.md) for the
+request path, network rules, and troubleshooting steps.
+
 The server always runs in Docker:
 
 ```bash
