@@ -1,4 +1,13 @@
 import { createKnowledgeApiClient, ReadingProgressConflictError } from "./api-client.js";
+import {
+  annotationHasNote,
+  annotationKind,
+  annotationKindIcon,
+  annotationKindLabel,
+  annotationNoteText,
+  annotationTextRef,
+  annotationTodoDone
+} from "./annotation-utils.js";
 import { applyCascadeSelection, normalizeHeadingSelections } from "./heading-cascade.js";
 import { stripSectionAnchors } from "./markdown-utils.js";
 import { renderDocument } from "./reader-renderer.js";
@@ -82,6 +91,9 @@ let currentItem: KnowledgeItem | undefined;
 let currentRawdoc: RawDoc | undefined;
 let currentReaderBootstrap: ReaderBootstrapResult | undefined;
 let currentAnnotations: Annotation[] = [];
+let activeAnnotationEditorClose: ((reason: "cancel" | "saved") => void) | null = null;
+const annotationDrafts = new Map<string, { text: string; color: string; status: "open" | "done" }>();
+const ANNOTATION_COLOR_PRESETS = ["#fff2a8", "#d7f0c2", "#cfe2ff", "#ffd7e6", "#e6d9ff", "#ffe2c2"];
 let currentDocId = "";
 let currentReaderCacheScope = "";
 let currentReaderCacheKey = "";
@@ -1095,23 +1107,54 @@ function showReaderPlaceholder(message: string): void {
 function showToast(
   message: string,
   tone: "neutral" | "success" | "warning" | "danger" = "neutral",
-  timeoutMs: number | null = tone === "danger" ? 6000 : 3500
+  timeoutMs?: number | null,
+  action?: { label: string; onClick: () => void }
 ): void {
   window.clearTimeout(toastTimer);
-  toastOutput.textContent = message;
+  toastOutput.replaceChildren();
+  const messageNodeEl = document.createElement("span");
+  messageNodeEl.className = "reader-toast-message";
+  messageNodeEl.textContent = message;
+  toastOutput.append(messageNodeEl);
+  if (action) {
+    const actionButton = document.createElement("button");
+    actionButton.type = "button";
+    actionButton.className = "reader-toast-action";
+    actionButton.textContent = action.label;
+    actionButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+      hideToast();
+      action.onClick();
+    });
+    toastOutput.append(actionButton);
+  }
   toastOutput.dataset.tone = tone;
+  if (action) {
+    toastOutput.dataset.action = "true";
+  } else {
+    delete toastOutput.dataset.action;
+  }
   toastOutput.setAttribute("role", tone === "danger" ? "alert" : "status");
   toastOutput.setAttribute("aria-live", tone === "danger" ? "assertive" : "polite");
   toastOutput.hidden = false;
 
-  if (timeoutMs === null) {
+  const resolvedTimeout = timeoutMs === undefined
+    ? (action || tone === "danger" ? 6000 : 3500)
+    : timeoutMs;
+  if (resolvedTimeout === null) {
     toastTimer = undefined;
     return;
   }
   toastTimer = window.setTimeout(() => {
     toastOutput.hidden = true;
     toastTimer = undefined;
-  }, timeoutMs);
+  }, resolvedTimeout);
+}
+
+function hideToast(): void {
+  window.clearTimeout(toastTimer);
+  toastTimer = undefined;
+  toastOutput.hidden = true;
 }
 
 function messageNode(message: string): HTMLElement {
@@ -1409,17 +1452,12 @@ function updateHeadingStatus(state: import("./types.js").TaskState): void {
 function applyHighlightOverlays(container: HTMLElement, annotations: Annotation[]): void {
   clearHighlightOverlays(container);
   for (const anno of annotations) {
-    if (anno.type !== "highlight" && anno.type !== "note") continue;
-    const textRef = anno.type === "highlight" ? anno.text_ref : (anno as Annotation & { text_ref?: string }).text_ref;
+    if (anno.type !== "highlight" && anno.type !== "note" && anno.type !== "todo") continue;
+    const textRef = annotationTextRef(anno);
     if (!textRef) continue;
     const elements = Array.from(container.querySelectorAll(`[data-section-id="${anno.section_id}"]`));
     for (const element of elements) {
-      const applied = wrapTextInSection(
-        element as HTMLElement, textRef, anno.annotation_id,
-        anno.type === "highlight"
-          ? (anno as Annotation & { color?: string }).color ?? anno.created_by?.color ?? null
-          : null
-      );
+      const applied = wrapTextInSection(element as HTMLElement, textRef, anno);
       if (applied) break;
     }
   }
@@ -1437,10 +1475,9 @@ function clearHighlightOverlays(container: HTMLElement): void {
 function wrapTextInSection(
   element: HTMLElement,
   searchText: string,
-  annotationId: string,
-  color: string | null
+  annotation: Annotation
 ): boolean {
-  if (wrapTextInElement(element, searchText, annotationId, color)) {
+  if (wrapTextInElement(element, searchText, annotation)) {
     return true;
   }
 
@@ -1472,15 +1509,14 @@ function wrapTextInSection(
   }
 
   return matches.every((match) =>
-    wrapTextInElement(match.element, match.text, annotationId, color, match.offset)
+    wrapTextInElement(match.element, match.text, annotation, match.offset)
   );
 }
 
 function wrapTextInElement(
   element: HTMLElement,
   searchText: string,
-  annotationId: string,
-  color: string | null,
+  annotation: Annotation,
   searchStartOffset = 0
 ): boolean {
   const fullText = element.textContent ?? "";
@@ -1521,11 +1557,21 @@ function wrapTextInElement(
 
   const mark = document.createElement("mark");
   mark.className = "annotation-highlight";
-  mark.dataset.annotationId = annotationId;
+  mark.classList.add(`annotation-kind-${annotation.type}`);
+  if (annotationHasNote(annotation)) mark.classList.add("has-note");
+  if (annotation.type === "todo") {
+    mark.classList.add("annotation-todo");
+    if (annotation.status === "done") mark.classList.add("is-done");
+    mark.title = annotation.status === "done" ? "Todo (done)" : "Todo (open)";
+  }
+  mark.dataset.annotationId = annotation.annotation_id;
+  const color = annotation.type === "highlight" || annotation.type === "note"
+    ? annotation.color ?? annotation.created_by?.color ?? null
+    : null;
   if (color) mark.style.setProperty("--annotation-highlight-color", color);
   mark.addEventListener("click", (e) => {
     e.stopPropagation();
-    showAnnotationPopup(annotationId, mark);
+    openAnnotationEditorForAnnotation(annotation.annotation_id, mark);
   });
 
   try {
@@ -1538,74 +1584,364 @@ function wrapTextInElement(
   return true;
 }
 
-function showAnnotationPopup(annotationId: string, anchor: HTMLElement): void {
-  const previous = document.querySelector(".annotation-popup");
-  if (previous) {
-    const prevId = (previous as HTMLElement).dataset.annotationId;
-    previous.remove();
-    if (prevId === annotationId) return;
+interface AnnotationEditorOptions {
+  mode: "create" | "edit";
+  kind: "highlight" | "note" | "todo";
+  annotation?: Annotation;
+  quote: string;
+  sectionId: string;
+  anchorRange?: Range;
+  anchorElement?: HTMLElement;
+  anchorRect?: DOMRect;
+}
+
+function openAnnotationEditorForAnnotation(annotationId: string, anchor: HTMLElement): void {
+  const annotation = currentAnnotations.find((item) => item.annotation_id === annotationId);
+  if (!annotation) return;
+  if (annotation.type !== "highlight" && annotation.type !== "note" && annotation.type !== "todo") return;
+  const openEditor = document.querySelector(".annotation-editor") as HTMLElement | null;
+  if (openEditor?.dataset.annotationId === annotationId) {
+    activeAnnotationEditorClose?.("cancel");
+    return;
   }
-  const anno = currentAnnotations.find((a) => a.annotation_id === annotationId);
-  if (!anno) return;
+  const kind: "highlight" | "note" | "todo" = annotation.type === "todo"
+    ? "todo"
+    : annotation.type === "note" || annotationHasNote(annotation)
+      ? "note"
+      : "highlight";
+  openAnnotationEditor({
+    mode: "edit",
+    kind,
+    annotation,
+    quote: annotationTextRef(annotation) ?? "",
+    sectionId: annotation.section_id,
+    anchorElement: anchor
+  });
+}
 
-  const popup = document.createElement("div");
-  popup.className = "annotation-popup";
-  popup.dataset.annotationId = annotationId;
-  const noteText = anno.type === "highlight" ? anno.note : anno.type === "note" || anno.type === "summary" ? anno.note : "";
-  const colorLabel = safeAnnotationColor(annotationColor(anno));
-  const authorName = anno.created_by?.name ?? "convexwf";
-  const typeLabel = capitalizeLabel(anno.type);
-  const textRef = anno.type === "highlight" ? anno.text_ref : (anno as Annotation & { text_ref?: string }).text_ref;
-  const updatedAt = formatShortTimestamp(anno.updated_at);
-  const mainBody = noteText || (textRef && anno.type !== "highlight" ? textRef : "");
+function openAnnotationEditorForSelection(
+  kind: "note" | "todo",
+  quote: string,
+  sectionId: string,
+  range: Range
+): void {
+  openAnnotationEditor({
+    mode: "create",
+    kind,
+    quote,
+    sectionId,
+    anchorRange: range.cloneRange(),
+    anchorRect: range.getBoundingClientRect()
+  });
+}
 
-  popup.innerHTML = `
-    <div class="annotation-popup-header">
-      <div class="annotation-popup-title-stack">
-        <span class="annotation-popup-type"${colorLabel ? ` style="--anno-accent:${colorLabel}"` : ""}>
-          ${colorLabel ? `<span class="annotation-popup-swatch" style="background:${colorLabel}"></span>` : ""}
-          ${escapeHtml(typeLabel)}
-        </span>
-        <span class="annotation-popup-section">${escapeHtml(authorName)} · ${escapeHtml(updatedAt)}</span>
-      </div>
-      <button class="annotation-popup-close" aria-label="Close annotation">&times;</button>
+function openAnnotationEditor(options: AnnotationEditorOptions): void {
+  activeAnnotationEditorClose?.("cancel");
+  const isEdit = options.mode === "edit" && !!options.annotation;
+  const annotation = options.annotation;
+  const draftKey = isEdit
+    ? `edit:${annotation!.annotation_id}`
+    : `create:${options.kind}:${options.sectionId}:${options.quote.slice(0, 80)}`;
+  const draft = annotationDrafts.get(draftKey);
+  const initialText = draft?.text ?? (annotation ? annotationNoteText(annotation) : "");
+  const annotationColorValue = annotation && (annotation.type === "highlight" || annotation.type === "note")
+    ? annotation.color ?? annotation.created_by?.color
+    : undefined;
+  let selectedColor = safeAnnotationColor(draft?.color)
+    ?? safeAnnotationColor(annotationColorValue)
+    ?? safeAnnotationColor(settings.annotatorColor)
+    ?? ANNOTATION_COLOR_PRESETS[0];
+  let todoStatus: "open" | "done" = draft?.status ?? (annotation?.type === "todo" ? annotation.status : "open");
+  let lastRect: DOMRect | null = options.anchorRect
+    ?? options.anchorElement?.getBoundingClientRect()
+    ?? options.anchorRange?.getBoundingClientRect()
+    ?? null;
+  let closed = false;
+  const anchorElement = options.anchorElement ?? null;
+  const anchorRange = options.anchorRange ?? null;
+  const kindLabel = annotationKindLabel(options.kind);
+
+  const editor = document.createElement("div");
+  editor.className = "annotation-editor";
+  editor.dataset.annotationId = annotation?.annotation_id ?? "";
+  editor.setAttribute("role", "dialog");
+  editor.setAttribute("aria-label", isEdit ? "Edit annotation" : options.kind === "todo" ? "New todo" : "New note");
+  editor.innerHTML = `
+    <div class="annotation-editor-header">
+      <span class="annotation-editor-title">
+        <span class="annotation-editor-icon" aria-hidden="true">${annotationKindIcon(options.kind, todoStatus === "done")}</span>
+        <span>${escapeHtml(isEdit ? kindLabel : `New ${kindLabel}`)}</span>
+      </span>
+      <button class="annotation-editor-close" type="button" aria-label="Close">&times;</button>
     </div>
-    ${textRef ? `<div class="annotation-popup-ref">${escapeHtml(textRef)}</div>` : ""}
-    ${mainBody ? `<div class="annotation-popup-body">${escapeHtml(mainBody)}</div>` : ""}
-    <div class="annotation-popup-actions">
-      ${anno.orphaned ? '<span class="annotation-popup-badge">Orphaned</span>' : ""}
-      <button class="annotation-popup-delete" data-id="${anno.annotation_id}">Delete</button>
+    ${options.quote ? `<div class="annotation-editor-quote">${escapeHtml(options.quote)}</div>` : ""}
+    ${options.kind === "todo" ? `<label class="annotation-editor-status"><input class="annotation-editor-done" type="checkbox"${todoStatus === "done" ? " checked" : ""} /> <span>Done</span></label>` : ""}
+    <textarea class="annotation-editor-input" rows="4" placeholder="${options.kind === "todo" ? "What needs to be done?" : "Write a note..."}"></textarea>
+    ${options.kind === "todo" ? "" : `<div class="annotation-editor-colors" role="group" aria-label="Highlight color"></div>`}
+    <div class="annotation-editor-error" role="alert" hidden></div>
+    <div class="annotation-editor-actions">
+      ${isEdit ? `<button class="annotation-editor-delete" type="button">Delete</button>` : ""}
+      <span class="annotation-editor-spacer"></span>
+      <button class="annotation-editor-cancel" type="button">Cancel</button>
+      <button class="annotation-editor-save" type="button">Save</button>
     </div>
   `;
+  const textarea = editor.querySelector(".annotation-editor-input") as HTMLTextAreaElement;
+  const errorEl = editor.querySelector(".annotation-editor-error") as HTMLElement;
+  const saveBtn = editor.querySelector(".annotation-editor-save") as HTMLButtonElement;
+  const cancelBtn = editor.querySelector(".annotation-editor-cancel") as HTMLButtonElement;
+  const deleteBtn = editor.querySelector(".annotation-editor-delete") as HTMLButtonElement | null;
+  const closeBtn = editor.querySelector(".annotation-editor-close") as HTMLButtonElement;
+  const doneBox = editor.querySelector(".annotation-editor-done") as HTMLInputElement | null;
+  textarea.value = initialText;
 
-  const closePopup = () => popup.remove();
-  popup.querySelector(".annotation-popup-close")?.addEventListener("click", closePopup);
-
-  popup.querySelector(".annotation-popup-delete")?.addEventListener("click", async () => {
-    await client.deleteItemAnnotation(currentItemId, anno.annotation_id);
-    currentAnnotations = currentAnnotations.filter((a) => a.annotation_id !== anno.annotation_id);
-    popup.remove();
-    const marks = Array.from(document.querySelectorAll(`mark[data-annotation-id="${anno.annotation_id}"]`));
-    for (const mark of marks) {
-      const parent = mark.parentNode;
-      if (!parent) continue;
-      while (mark.firstChild) {
-        parent.insertBefore(mark.firstChild, mark);
-      }
-      parent.removeChild(mark);
+  const colorsEl = editor.querySelector(".annotation-editor-colors") as HTMLElement | null;
+  if (colorsEl) {
+    for (const color of ANNOTATION_COLOR_PRESETS) {
+      const swatch = document.createElement("button");
+      swatch.type = "button";
+      swatch.className = "annotation-editor-swatch";
+      swatch.dataset.color = color;
+      swatch.style.background = color;
+      swatch.setAttribute("aria-label", `Color ${color}`);
+      swatch.setAttribute("aria-pressed", String(color === selectedColor));
+      if (color === selectedColor) swatch.classList.add("active");
+      swatch.addEventListener("click", () => {
+        selectedColor = color;
+        for (const other of Array.from(colorsEl.querySelectorAll<HTMLButtonElement>(".annotation-editor-swatch"))) {
+          const active = other.dataset.color === color;
+          other.classList.toggle("active", active);
+          other.setAttribute("aria-pressed", String(active));
+        }
+      });
+      colorsEl.append(swatch);
     }
-    renderAnnotationSidebar();
-  });
+  }
 
-  const outsideClick = (e: MouseEvent) => {
-    if (!popup.contains(e.target as Node) && e.target !== anchor) {
-      popup.remove();
-      document.removeEventListener("click", outsideClick);
+  const showError = (message: string): void => {
+    errorEl.textContent = message;
+    errorEl.hidden = false;
+  };
+  const clearError = (): void => {
+    errorEl.hidden = true;
+    errorEl.textContent = "";
+  };
+
+  const position = (): void => {
+    if (!lastRect) return;
+    if (anchorElement) {
+      if (!anchorElement.isConnected) return;
+      lastRect = anchorElement.getBoundingClientRect();
+    } else if (anchorRange) {
+      const rect = anchorRange.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) lastRect = rect;
+    }
+    const margin = 8;
+    const gap = 8;
+    const width = editor.offsetWidth;
+    const height = editor.offsetHeight;
+    if (!width || !height) return;
+    let left = lastRect.left + lastRect.width / 2 - width / 2;
+    let top = lastRect.bottom + gap;
+    if (top + height > globalThis.innerHeight - margin) {
+      top = lastRect.top - height - gap;
+    }
+    left = Math.max(margin, Math.min(left, globalThis.innerWidth - width - margin));
+    top = Math.max(margin, Math.min(top, globalThis.innerHeight - height - margin));
+    editor.style.left = `${left}px`;
+    editor.style.top = `${top}px`;
+  };
+
+  const onDocumentClick = (event: MouseEvent): void => {
+    const target = event.target as Node;
+    if (editor.contains(target)) return;
+    if (anchorElement && (target === anchorElement || anchorElement.contains(target))) return;
+    cleanup("cancel", false);
+  };
+
+  const cleanup = (reason: "cancel" | "saved", restoreToolbar: boolean): void => {
+    if (closed) return;
+    closed = true;
+    if (reason === "cancel") {
+      annotationDrafts.set(draftKey, { text: textarea.value, color: selectedColor, status: todoStatus });
+    }
+    document.removeEventListener("click", onDocumentClick);
+    globalThis.removeEventListener("scroll", position);
+    globalThis.removeEventListener("resize", position);
+    editor.remove();
+    activeAnnotationEditorClose = null;
+    if (reason === "cancel" && restoreToolbar && options.mode === "create" && anchorRange) {
+      const selection = globalThis.getSelection();
+      if (selection) {
+        selection.removeAllRanges();
+        selection.addRange(anchorRange);
+        const sectionEl = contentOutput.querySelector(`[data-section-id="${options.sectionId}"]`);
+        if (sectionEl) showAnnotationToolbar(selection, sectionEl as HTMLElement);
+      }
     }
   };
-  globalThis.setTimeout(() => document.addEventListener("click", outsideClick), 0);
 
-  anchor.insertAdjacentElement("afterend", popup);
+  const save = async (): Promise<void> => {
+    clearError();
+    const text = textarea.value.trim();
+    if (options.kind !== "highlight" && !text) {
+      showError("Please enter some text first.");
+      textarea.focus();
+      return;
+    }
+    if (!currentItemId || !currentDocId) {
+      showError("The reader is not ready yet.");
+      return;
+    }
+    const now = new Date().toISOString();
+    const author = {
+      name: settings.annotatorName,
+      source: "extension" as const,
+      color: settings.annotatorColor
+    };
+    let next: Annotation;
+    if (isEdit && annotation) {
+      if (annotation.type === "highlight") {
+        next = {
+          ...annotation,
+          note: text || undefined,
+          color: selectedColor,
+          created_by: annotation.created_by ?? author,
+          updated_at: now
+        };
+      } else if (annotation.type === "note") {
+        next = {
+          ...annotation,
+          note: text,
+          text_ref: annotation.text_ref ?? options.quote.slice(0, 500),
+          color: selectedColor,
+          created_by: annotation.created_by ?? author,
+          updated_at: now
+        };
+      } else if (annotation.type === "todo") {
+        next = {
+          ...annotation,
+          note: text,
+          status: todoStatus,
+          created_by: annotation.created_by ?? author,
+          updated_at: now
+        };
+      } else {
+        return;
+      }
+    } else if (options.kind === "todo") {
+      next = {
+        type: "todo",
+        annotation_id: crypto.randomUUID(),
+        doc_id: currentDocId,
+        section_id: options.sectionId,
+        note: text,
+        text_ref: options.quote.slice(0, 500),
+        status: todoStatus,
+        created_by: author,
+        created_at: now,
+        updated_at: now
+      };
+    } else {
+      next = {
+        type: "note",
+        annotation_id: crypto.randomUUID(),
+        doc_id: currentDocId,
+        section_id: options.sectionId,
+        note: text,
+        text_ref: options.quote.slice(0, 500),
+        color: selectedColor,
+        created_by: author,
+        created_at: now,
+        updated_at: now
+      };
+    }
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Saving...";
+    try {
+      const result = await client.saveItemAnnotation(currentItemId, next);
+      if (!result.saved) {
+        throw new Error("The server rejected this annotation (it may already exist).");
+      }
+      const index = currentAnnotations.findIndex((item) => item.annotation_id === next.annotation_id);
+      if (index >= 0) currentAnnotations[index] = next;
+      else currentAnnotations.push(next);
+      annotationDrafts.delete(draftKey);
+      cleanup("saved", false);
+      applyAnnotations(currentAnnotations);
+      showToast(isEdit ? "Annotation updated." : options.kind === "todo" ? "Todo saved." : "Note saved.", "success");
+      globalThis.getSelection()?.removeAllRanges();
+    } catch (error) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = "Save";
+      showError(`Could not save. ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
+  const removeAnnotation = async (): Promise<void> => {
+    if (!isEdit || !annotation) return;
+    if (deleteBtn) deleteBtn.disabled = true;
+    try {
+      await client.deleteItemAnnotation(currentItemId, annotation.annotation_id);
+    } catch (error) {
+      if (deleteBtn) deleteBtn.disabled = false;
+      showError(`Could not delete. ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    const snapshot: Annotation = { ...annotation };
+    annotationDrafts.delete(draftKey);
+    cleanup("saved", false);
+    currentAnnotations = currentAnnotations.filter((item) => item.annotation_id !== annotation.annotation_id);
+    applyAnnotations(currentAnnotations);
+    showToast("Annotation deleted.", "neutral", 6000, {
+      label: "Undo",
+      onClick: () => { void restoreDeletedAnnotation(snapshot); }
+    });
+  };
+
+  closeBtn.addEventListener("click", () => cleanup("cancel", true));
+  cancelBtn.addEventListener("click", () => cleanup("cancel", true));
+  saveBtn.addEventListener("click", () => { void save(); });
+  deleteBtn?.addEventListener("click", () => { void removeAnnotation(); });
+  doneBox?.addEventListener("change", () => {
+    todoStatus = doneBox.checked ? "done" : "open";
+    const iconEl = editor.querySelector(".annotation-editor-icon");
+    if (iconEl) iconEl.textContent = annotationKindIcon(options.kind, todoStatus === "done");
+  });
+  editor.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      cleanup("cancel", true);
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      void save();
+    }
+  });
+
+  document.body.append(editor);
+  position();
+  globalThis.addEventListener("scroll", position, { passive: true });
+  globalThis.addEventListener("resize", position);
+  globalThis.setTimeout(() => document.addEventListener("click", onDocumentClick), 0);
+  activeAnnotationEditorClose = (reason) => cleanup(reason, false);
+  textarea.focus();
+  textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+}
+
+async function restoreDeletedAnnotation(annotation: Annotation): Promise<void> {
+  try {
+    const result = await client.saveItemAnnotation(currentItemId, annotation);
+    if (!result.saved) {
+      throw new Error("The server rejected the restore.");
+    }
+    currentAnnotations.push(annotation);
+    applyAnnotations(currentAnnotations);
+    showToast("Annotation restored.", "success");
+  } catch (error) {
+    showToast(`Could not restore. ${error instanceof Error ? error.message : String(error)}`, "danger");
+  }
 }
 
 function applySummaryIndicators(): void {
@@ -1695,11 +2031,11 @@ function renderAnnotationSidebar(): void {
   annotLabel.className = "annotation-count-label";
   const summaryCount = countByType(currentAnnotations);
   const summaryLine = total === 0
-    ? "No highlights, notes, or summaries yet."
+    ? "No highlights, notes, todos, or summaries yet."
     : `${total} annotation${total === 1 ? "" : "s"} in this document`;
   const detailLine = total === 0
     ? "Start by selecting text in the reader."
-    : `${summaryCount.highlight} highlight${summaryCount.highlight === 1 ? "" : "s"} · ${summaryCount.note} note${summaryCount.note === 1 ? "" : "s"} · ${summaryCount.summary} summar${summaryCount.summary === 1 ? "y" : "ies"}`;
+    : `${summaryCount.highlight} highlight${summaryCount.highlight === 1 ? "" : "s"} · ${summaryCount.note} note${summaryCount.note === 1 ? "" : "s"} · ${summaryCount.todo} todo${summaryCount.todo === 1 ? "" : "s"} · ${summaryCount.summary} summar${summaryCount.summary === 1 ? "y" : "ies"}`;
   const annotMeta = documentCreate("div", summaryLine);
   annotMeta.className = "annotation-summary-meta";
   const annotDetail = documentCreate("div", detailLine);
@@ -1707,20 +2043,20 @@ function renderAnnotationSidebar(): void {
   summary.append(annotLabel, annotMeta, annotDetail);
 
   if (total === 0) {
-    const empty = documentCreate("div", "Select text to create your first highlight or note.");
+    const empty = documentCreate("div", "Select text to create your first highlight, note, or todo.");
     empty.className = "annotation-empty-state";
     container.append(summary, empty);
     return;
   }
 
-  const types = ["highlight", "note", "summary"] as const;
+  const types = ["highlight", "note", "todo", "summary"] as const;
   const filterBar = document.createElement("div");
   filterBar.className = "annotation-filter";
   for (const type of types) {
-    const count = currentAnnotations.filter((a) => a.type === type).length;
+    const count = currentAnnotations.filter((annotation) => annotationKind(annotation) === type).length;
     if (count === 0) continue;
     const btn = document.createElement("button");
-    btn.textContent = `${type[0].toUpperCase()}${type.slice(1)} ${count}`;
+    btn.textContent = `${annotationKindLabel(type)} ${count}`;
     btn.className = "annotation-filter-btn active";
     btn.title = `${count} ${type}(s)`;
     btn.addEventListener("click", () => {
@@ -1757,23 +2093,24 @@ function renderAnnotationSidebar(): void {
   }
 
   for (const anno of orderedAnnotations) {
+    const kind = annotationKind(anno);
+    const done = annotationTodoDone(anno);
     const item = document.createElement("div");
     item.className = "annotation-item";
-    item.dataset.type = anno.type;
+    item.dataset.type = kind;
     item.dataset.sectionId = anno.section_id;
+    if (done) item.classList.add("is-done");
 
     if (anno.type === "summary") {
       const level = sectionLevels.get(anno.section_id);
       if (level) item.classList.add(`summary-level-${level}`);
     }
 
-    const typeIcons: Record<string, string> = {"highlight":"◆","note":"✎","summary":"◈","tag":"#","bookmark":"★"};
-    const typeIcon = typeIcons[anno.type] ?? "•";
+    const typeIcon = annotationKindIcon(kind, done);
     const color = safeAnnotationColor(annotationColor(anno));
     const authorName = anno.created_by?.name ?? "convexwf";
-
-    const textRef = anno.type === "highlight" ? anno.text_ref : (anno as Annotation & { text_ref?: string }).text_ref;
-    const note = anno.type === "highlight" ? anno.note : anno.type === "note" || anno.type === "summary" ? anno.note : "";
+    const textRef = annotationTextRef(anno);
+    const note = annotationNoteText(anno);
     const body = note || textRef || "(empty)";
     const ref = textRef && note ? textRef : "";
     const timeLabel = formatShortTimestamp(anno.updated_at);
@@ -1788,7 +2125,7 @@ function renderAnnotationSidebar(): void {
       <div class="anno-item-top">
         <span class="anno-item-type"${color ? ` style="--anno-accent:${color}"` : ""}>
           <span class="anno-icon"${color ? ` style="color:${color}"` : ""}>${typeIcon}</span>
-          <strong>${escapeHtml(capitalizeLabel(anno.type))}</strong>
+          <strong>${escapeHtml(annotationKindLabel(kind))}</strong>
         </span>
         <span class="anno-item-section">${escapeHtml(authorName)}</span>
       </div>
@@ -1796,12 +2133,48 @@ function renderAnnotationSidebar(): void {
       <div class="anno-item-body">${escapeHtml(body)}</div>
       <div class="anno-item-meta">
         <span>${escapeHtml(timeLabel)}</span>
-        ${anno.orphaned ? '<span>Orphaned</span>' : ""}
+        ${anno.orphaned ? "<span>Orphaned</span>" : ""}
       </div>
     `;
+    if (anno.type === "todo") {
+      const toggle = document.createElement("label");
+      toggle.className = "anno-todo-toggle";
+      toggle.title = done ? "Mark as open" : "Mark as done";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.className = "anno-todo-checkbox";
+      checkbox.checked = done;
+      checkbox.addEventListener("click", (event) => event.stopPropagation());
+      checkbox.addEventListener("change", () => { void setTodoStatus(anno, checkbox.checked); });
+      const labelText = document.createElement("span");
+      labelText.textContent = "Done";
+      toggle.append(checkbox, labelText);
+      item.append(toggle);
+    }
     list.append(item);
   }
   container.append(list);
+}
+
+async function setTodoStatus(annotation: Annotation, done: boolean): Promise<void> {
+  if (annotation.type !== "todo") return;
+  const index = currentAnnotations.findIndex((item) => item.annotation_id === annotation.annotation_id);
+  if (index < 0) return;
+  const updated: Annotation = {
+    ...annotation,
+    status: done ? "done" : "open",
+    updated_at: new Date().toISOString()
+  };
+  currentAnnotations[index] = updated;
+  applyAnnotations(currentAnnotations);
+  try {
+    const result = await client.saveItemAnnotation(currentItemId, updated);
+    if (!result.saved) throw new Error("The server rejected the update.");
+  } catch (error) {
+    currentAnnotations[index] = annotation;
+    applyAnnotations(currentAnnotations);
+    showToast(`Could not update todo. ${error instanceof Error ? error.message : String(error)}`, "danger");
+  }
 }
 
 function toggleAnnotationType(container: HTMLElement, type: string, visible: boolean): void {
@@ -1823,23 +2196,21 @@ function annotationColor(annotation: Annotation): string | undefined {
   if (annotation.type === "highlight" || annotation.type === "note") {
     return annotation.color ?? annotation.created_by?.color;
   }
-  return annotation.created_by?.color;
+  return undefined;
 }
 
-function countByType(annotations: Annotation[]): { highlight: number; note: number; summary: number } {
+function countByType(annotations: Annotation[]): { highlight: number; note: number; todo: number; summary: number } {
   return annotations.reduce(
     (acc, annotation) => {
-      if (annotation.type === "highlight") acc.highlight += 1;
-      if (annotation.type === "note") acc.note += 1;
-      if (annotation.type === "summary") acc.summary += 1;
+      const kind = annotationKind(annotation);
+      if (kind === "highlight") acc.highlight += 1;
+      if (kind === "note") acc.note += 1;
+      if (kind === "todo") acc.todo += 1;
+      if (kind === "summary") acc.summary += 1;
       return acc;
     },
-    { highlight: 0, note: 0, summary: 0 }
+    { highlight: 0, note: 0, todo: 0, summary: 0 }
   );
-}
-
-function capitalizeLabel(value: string): string {
-  return value.charAt(0).toUpperCase() + value.slice(1);
 }
 
 function formatShortTimestamp(value: string): string {
@@ -1879,87 +2250,87 @@ function sourceSummary(item: KnowledgeItem | undefined, document: KnowledgeDocum
 
 function showAnnotationToolbar(selection: Selection, sectionEl: HTMLElement): void {
   removeAnnotationToolbar();
-  const range = selection.getRangeAt(0);
+  if (!selection.rangeCount) return;
+  const range = selection.getRangeAt(0).cloneRange();
+  const selectedText = selection.toString().trim();
+  const sectionId = sectionEl.dataset.sectionId;
+  if (!selectedText || !sectionId || !currentDocId) return;
   const rect = range.getBoundingClientRect();
   const toolbar = document.createElement("div");
   toolbar.id = "annotation-toolbar";
-  toolbar.style.cssText = `position:fixed;left:${rect.left + rect.width / 2 - 60}px;top:${rect.bottom + 6}px;z-index:200;`;
+  toolbar.style.cssText = "position:fixed;visibility:hidden;z-index:200;";
   toolbar.innerHTML = `
-    <button data-action="highlight">Highlight</button>
-    <button data-action="note">Note</button>
+    <button data-action="highlight" type="button">Highlight</button>
+    <button data-action="note" type="button">Note</button>
+    <button data-action="todo" type="button">Todo</button>
   `;
-  for (const btn of Array.from(toolbar.querySelectorAll("button"))) {
+  document.body.append(toolbar);
+  const width = toolbar.offsetWidth;
+  const height = toolbar.offsetHeight;
+  let left = rect.left + rect.width / 2 - width / 2;
+  let top = rect.bottom + 6;
+  if (top + height > globalThis.innerHeight - 8) {
+    top = rect.top - height - 6;
+  }
+  left = Math.max(8, Math.min(left, globalThis.innerWidth - width - 8));
+  top = Math.max(8, Math.min(top, globalThis.innerHeight - height - 8));
+  toolbar.style.left = `${left}px`;
+  toolbar.style.top = `${top}px`;
+  toolbar.style.visibility = "";
+  for (const btn of Array.from(toolbar.querySelectorAll<HTMLButtonElement>("button"))) {
     btn.addEventListener("click", async () => {
       const action = btn.dataset.action ?? "highlight";
-      const text = selection.toString().trim();
-      const sectionId = sectionEl.dataset.sectionId;
-      if (!text || !sectionId || !currentDocId) return;
-      await createAnnotationFromSelection(action, text, sectionId);
       removeAnnotationToolbar();
-      selection.removeAllRanges();
+      if (action === "note" || action === "todo") {
+        openAnnotationEditorForSelection(action, selectedText, sectionId, range);
+        return;
+      }
+      const annotation = buildHighlightAnnotation(selectedText, sectionId);
+      if (await saveNewAnnotation(annotation)) {
+        selection.removeAllRanges();
+      }
     });
   }
-  document.body.append(toolbar);
 }
 
 function removeAnnotationToolbar(): void {
   document.getElementById("annotation-toolbar")?.remove();
 }
 
-async function createAnnotationFromSelection(
-  action: string,
-  text: string,
-  sectionId: string
-): Promise<void> {
-  const annotationId = crypto.randomUUID();
+function buildHighlightAnnotation(text: string, sectionId: string): Annotation {
   const now = new Date().toISOString();
-  let annotation: Annotation;
-  if (action === "tag") {
-    const label = globalThis.prompt("Tag label:", text.slice(0, 50));
-    if (!label?.trim()) return;
-    annotation = {
-      type: "tag",
-      annotation_id: annotationId,
-      doc_id: currentDocId,
-      section_id: sectionId,
-      label: label.trim().slice(0, 50),
-      created_at: now,
-      updated_at: now
-    };
-  } else if (action === "note") {
-    const note = globalThis.prompt("Note text:", "");
-    if (!note?.trim()) return;
-    annotation = {
-      type: "note",
-      annotation_id: annotationId,
-      doc_id: currentDocId,
-      section_id: sectionId,
-      note: note.trim(),
-      text_ref: text.slice(0, 200),
-      color: settings.annotatorColor,
-      created_by: { name: settings.annotatorName, source: "extension", color: settings.annotatorColor },
-      created_at: now,
-      updated_at: now
-    };
-  } else {
-    annotation = {
-      type: "highlight",
-      annotation_id: annotationId,
-      doc_id: currentDocId,
-      section_id: sectionId,
-      text_ref: text.slice(0, 500),
-      color: settings.annotatorColor,
-      created_by: { name: settings.annotatorName, source: "extension", color: settings.annotatorColor },
-      created_at: now,
-      updated_at: now
-    };
-  }
+  return {
+    type: "highlight",
+    annotation_id: crypto.randomUUID(),
+    doc_id: currentDocId,
+    section_id: sectionId,
+    text_ref: text.slice(0, 500),
+    color: settings.annotatorColor,
+    created_by: {
+      name: settings.annotatorName,
+      source: "extension",
+      color: settings.annotatorColor
+    },
+    created_at: now,
+    updated_at: now
+  };
+}
+
+async function saveNewAnnotation(annotation: Annotation): Promise<boolean> {
+  if (!currentItemId) return false;
   try {
-    await client.saveItemAnnotation(currentItemId, annotation);
-  } catch {
-    return;
+    const result = await client.saveItemAnnotation(currentItemId, annotation);
+    if (!result.saved) {
+      showToast("Could not save. This annotation may already exist.", "danger");
+      return false;
+    }
+    currentAnnotations.push(annotation);
+    applyAnnotations(currentAnnotations);
+    return true;
+  } catch (error) {
+    showToast(`Could not save. ${error instanceof Error ? error.message : String(error)}`, "danger");
+    return false;
   }
-  await loadAndApplyAnnotations();
 }
 
 function buildExportMarkdown(markdown: string, annotations: Annotation[]): string {
@@ -1975,10 +2346,11 @@ function buildExportMarkdown(markdown: string, annotations: Annotation[]): strin
   for (const [type, annos] of grouped) {
     parts.push(`### ${type.charAt(0).toUpperCase() + type.slice(1)}s`, "");
     for (const anno of annos) {
-      const textRef = anno.type === "highlight" ? anno.text_ref : (anno as Annotation & { text_ref?: string }).text_ref;
-      const noteText2 = anno.type === "highlight" ? anno.note : anno.type === "note" || anno.type === "summary" ? anno.note : "";
+      const textRef = annotationTextRef(anno);
+      const noteText2 = annotationNoteText(anno);
       const body = [textRef, noteText2].filter(Boolean).join(" — ");
-      parts.push(`- [${type}] ${body || "(empty)"}`);
+      const todoPrefix = anno.type === "todo" ? (anno.status === "done" ? "[x] " : "[ ] ") : "";
+      parts.push(`- ${todoPrefix}[${type}] ${body || "(empty)"}`);
     }
     parts.push("");
   }

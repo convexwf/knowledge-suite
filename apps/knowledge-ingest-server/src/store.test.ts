@@ -142,6 +142,44 @@ describe("KnowledgeStore", () => {
     await store.close();
   });
 
+  it("round-trips todo annotations with status", async () => {
+    const store = new KnowledgeStore(storeRoot);
+    const item = fixture("88888888-8888-4888-8888-888888888888", "88888888-bbbb-4bbb-8bbb-888888888888", "Todo Title");
+    await store.save(item);
+    const todo = {
+      type: "todo" as const,
+      annotation_id: "todo-1",
+      doc_id: item.document.doc_id,
+      section_id: "section-1",
+      note: "Revisit this section",
+      text_ref: "quoted passage",
+      status: "open" as const,
+      created_at: "2026-12-09T00:00:00.000Z",
+      updated_at: "2026-12-09T00:00:00.000Z"
+    };
+    await expect(store.saveAnnotation(item.document.doc_id, todo)).resolves.toBe(true);
+    const loaded = await store.loadAnnotations(item.document.doc_id);
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]).toMatchObject({
+      type: "todo",
+      note: "Revisit this section",
+      text_ref: "quoted passage",
+      status: "open"
+    });
+    // The API returns schema-conformant annotations: the SQLite 0/1 flag must not leak
+    // through as a number, otherwise saving an edited annotation fails validation.
+    expect(loaded[0]).not.toHaveProperty("orphaned");
+
+    await expect(store.saveAnnotation(item.document.doc_id, {
+      ...todo,
+      status: "done",
+      updated_at: "2026-12-09T01:00:00.000Z"
+    })).resolves.toBe(true);
+    const updated = await store.loadAnnotations(item.document.doc_id);
+    expect(updated[0]).toMatchObject({ status: "done" });
+    store.close();
+  });
+
   it("rejects an older schema without applying an automatic migration", async () => {
     const initial = new KnowledgeStore(storeRoot);
     await initial.list();
@@ -153,7 +191,7 @@ describe("KnowledgeStore", () => {
 
     const outdated = new KnowledgeStore(storeRoot);
     await expect(outdated.list()).rejects.toThrow(
-      "Unsupported store schema version 13; expected 20"
+      "Unsupported store schema version 13; expected 21"
     );
     await outdated.close();
 
@@ -165,6 +203,30 @@ describe("KnowledgeStore", () => {
       expect((unchangedDatabase.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(13);
     } finally {
       unchangedDatabase.close();
+    }
+  });
+
+  it("migrates a v20 store by adding the annotation status column", async () => {
+    const initial = new KnowledgeStore(storeRoot);
+    await initial.list();
+    initial.close();
+
+    const database = new DatabaseSync(join(storeRoot, "index.sqlite3"));
+    database.exec("ALTER TABLE annotations DROP COLUMN status;");
+    database.exec("PRAGMA user_version = 20;");
+    database.close();
+
+    const migrated = new KnowledgeStore(storeRoot);
+    await migrated.list();
+    migrated.close();
+
+    const check = new DatabaseSync(join(storeRoot, "index.sqlite3"));
+    try {
+      const columns = check.prepare("PRAGMA table_info(annotations)").all() as Array<{ name: string }>;
+      expect(columns.map((column) => column.name)).toContain("status");
+      expect((check.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(21);
+    } finally {
+      check.close();
     }
   });
 
@@ -948,13 +1010,14 @@ function expectStoreSchema(root: string): void {
       "label",
       "ai_model",
       "summary_level",
+      "status",
       "orphaned",
       "created_at",
       "updated_at"
     ]));
 
     const userVersion = database.prepare("PRAGMA user_version").get() as { user_version: number };
-    expect(userVersion.user_version).toBe(20);
+    expect(userVersion.user_version).toBe(21);
 
     for (const [table, columns] of Object.entries(columnsByTable)) {
       expect(columns.filter((column) => column.endsWith("_path") && column !== "heading_path"))

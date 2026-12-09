@@ -169,8 +169,11 @@ queries.
 
 ### Annotations
 
-Highlight, tag, and annotate sections within saved documents. View all
-annotations per document in the annotations panel.
+Highlight text, attach a note, or create a todo from the selection
+toolbar. Notes and todos support multi-line editing in place, todos can be
+checked off, and every annotation is editable or deletable from the
+annotations panel. The annotations page provides a document-wide index
+with filters by highlight, note, and todo.
 
 ### Cloud Mirror Sync
 

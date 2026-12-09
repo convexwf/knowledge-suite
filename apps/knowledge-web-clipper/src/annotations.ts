@@ -1,4 +1,12 @@
 import { createKnowledgeApiClient } from "./api-client.js";
+import {
+  annotationKind,
+  annotationKindIcon,
+  annotationKindLabel,
+  annotationNoteText,
+  annotationTextRef,
+  annotationTodoDone
+} from "./annotation-utils.js";
 import { getSettings } from "./settings.js";
 import { openKnowledgePage } from "./tabs.js";
 import type { Annotation, AnnotationItemSummary, AnnotationType } from "./types.js";
@@ -144,16 +152,17 @@ function renderFilter(): void {
   const counts = new Map<string, number>();
   counts.set("all", currentAnnotations.length);
   for (const a of currentAnnotations) {
-    counts.set(a.type, (counts.get(a.type) ?? 0) + 1);
+    const kind = annotationKind(a);
+    counts.set(kind, (counts.get(kind) ?? 0) + 1);
   }
 
-  const types: Array<AnnotationType | "all"> = ["all", "summary", "highlight", "note", "tag"];
+  const types: Array<AnnotationType | "all"> = ["all", "summary", "highlight", "note", "todo", "tag"];
   for (const type of types) {
     const count = counts.get(type) ?? 0;
     if (count === 0 && type !== "all") continue;
     const btn = document.createElement("button");
     btn.className = "anno-filter-btn" + (currentFilter === type ? " active" : "");
-    btn.textContent = `${type === "all" ? "All" : type[0].toUpperCase() + type.slice(1)} ${count}`;
+    btn.textContent = `${type === "all" ? "All" : annotationKindLabel(type)} ${count}`;
     btn.addEventListener("click", () => {
       currentFilter = type;
       renderFilter();
@@ -171,7 +180,7 @@ function renderList(): void {
   listEl.innerHTML = "";
   const filtered = currentFilter === "all"
     ? currentAnnotations
-    : currentAnnotations.filter((a) => a.type === currentFilter);
+    : currentAnnotations.filter((a) => annotationKind(a) === currentFilter);
 
   if (filtered.length === 0) {
     emptyEl.removeAttribute("hidden");
@@ -192,20 +201,25 @@ function renderList(): void {
 }
 
 function renderCard(anno: Annotation): HTMLElement {
+  const kind = annotationKind(anno);
+  const done = annotationTodoDone(anno);
   const card = document.createElement("div");
-  card.className = "anno-card" + (anno.orphaned ? " orphaned" : "");
+  card.className = "anno-card" + (anno.orphaned ? " orphaned" : "") + (done ? " is-done" : "");
 
-  const typeIcons: Record<string, string> = { highlight: "◆", note: "✎", summary: "◈", tag: "#", bookmark: "★" };
-  const icon = typeIcons[anno.type] ?? "•";
-
+  const icon = annotationKindIcon(kind, done);
+  const note = annotationNoteText(anno);
+  const textRef = annotationTextRef(anno);
   let body = "";
-  if (anno.type === "highlight") {
+  if (anno.type === "tag") {
+    body = `#${escapeHtml(anno.label)}`;
+  } else if (anno.type === "bookmark") {
+    body = escapeHtml(anno.label ?? "");
+  } else if (anno.type === "highlight") {
     body = `<span class="text-ref">${escapeHtml(anno.text_ref)}</span>`;
     if (anno.note) body += ` — ${escapeHtml(anno.note)}`;
-  } else if (anno.type === "note" || anno.type === "summary") {
-    body = escapeHtml(anno.note);
-  } else if (anno.type === "tag") {
-    body = `#${escapeHtml(anno.label)}`;
+  } else {
+    body = note ? escapeHtml(note) : textRef ? escapeHtml(textRef) : "(empty)";
+    if (textRef && note) body += `<div class="anno-card-quote">${escapeHtml(textRef)}</div>`;
   }
 
   let meta = `section: ${anno.section_id}`;
@@ -216,18 +230,22 @@ function renderCard(anno: Annotation): HTMLElement {
   card.innerHTML = `
     <div class="anno-card-header">
       <span class="anno-card-type">
-        ${icon} ${anno.type}${anno.orphaned ? `<span class="orphaned-badge">⚠ orphaned</span>` : ""}
+        ${icon} ${escapeHtml(annotationKindLabel(kind))}${anno.orphaned ? `<span class="orphaned-badge">⚠ orphaned</span>` : ""}
       </span>
       <button class="anno-card-delete" data-id="${anno.annotation_id}">Delete</button>
     </div>
+    ${anno.type === "todo" ? `<label class="anno-card-todo"><input type="checkbox" class="anno-card-todo-checkbox"${done ? " checked" : ""}/> <span>${done ? "Done" : "Open"}</span></label>` : ""}
     <div class="anno-card-body">${body}</div>
     <div class="anno-card-meta">${meta}${anno.orphaned_at ? `<span>orphaned at ${anno.orphaned_at.slice(0, 10)}</span>` : ""}</div>
   `;
 
+  const todoCheckbox = card.querySelector(".anno-card-todo-checkbox") as HTMLInputElement | null;
+  todoCheckbox?.addEventListener("change", () => { void toggleTodo(anno, todoCheckbox.checked); });
+
   const deleteBtn = card.querySelector(".anno-card-delete") as HTMLButtonElement;
   deleteBtn.addEventListener("click", async () => {
     if (!currentItemId) return;
-    if (!confirm(`Delete this ${anno.type} annotation?`)) return;
+    if (!confirm(`Delete this ${kind} annotation?`)) return;
     try {
       await client.deleteItemAnnotation(currentItemId, anno.annotation_id);
       currentAnnotations = currentAnnotations.filter((a) => a.annotation_id !== anno.annotation_id);
@@ -248,6 +266,27 @@ function renderCard(anno: Annotation): HTMLElement {
   return card;
 }
 
+async function toggleTodo(anno: Annotation, done: boolean): Promise<void> {
+  if (anno.type !== "todo" || !currentItemId) return;
+  const updated: Annotation = {
+    ...anno,
+    status: done ? "done" : "open",
+    updated_at: new Date().toISOString()
+  };
+  try {
+    const result = await client.saveItemAnnotation(currentItemId, updated);
+    if (!result.saved) throw new Error("The server rejected the update.");
+    currentAnnotations = currentAnnotations.map((item) =>
+      item.annotation_id === anno.annotation_id ? updated : item
+    );
+    renderFilter();
+    renderList();
+  } catch (error) {
+    alert(`Update failed: ${error instanceof Error ? error.message : String(error)}`);
+    renderList();
+  }
+}
+
 function mustGet<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
   if (!el) throw new Error(`Missing element #${id}`);
@@ -264,7 +303,7 @@ function summarizeTypes(types: Record<string, number>): string {
     .filter(([, count]) => count > 0)
     .sort((left, right) => right[1] - left[1])
     .slice(0, 2)
-    .map(([type, count]) => `${type} ${count}`)
+    .map(([type, count]) => `${annotationKindLabel(type)} ${count}`)
     .join(" · ");
 }
 
@@ -274,7 +313,7 @@ function detailStats(item: AnnotationItemSummary): string {
     .sort((left, right) => right[1] - left[1]);
   const orphaned = currentAnnotations.filter((annotation) => annotation.orphaned).length;
   const topType = entries[0];
-  const topTypeLabel = topType ? escapeHtml(topType[0]) : "No active type";
+  const topTypeLabel = topType ? escapeHtml(annotationKindLabel(topType[0])) : "No active type";
   const topTypeValue = topType ? String(topType[1]) : "0";
 
   return [

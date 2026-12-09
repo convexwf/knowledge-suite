@@ -502,6 +502,26 @@ h2 {
   color: var(--state-danger-fg);
 }
 
+.reader-toast[data-action="true"] {
+  pointer-events: auto;
+}
+
+.reader-toast-action {
+  background: rgba(255, 255, 255, 0.18);
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+  margin-left: 10px;
+  min-height: 0;
+  padding: 3px 8px;
+}
+
+.reader-toast-action:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+
 @media (max-width: 840px) {
   .reader-shell {
     padding: 16px;
@@ -860,6 +880,242 @@ h2 {
 
 .annotation-popup-delete:hover {
   background: #fce4e4;
+}
+
+/* ---- Annotation Note / Todo Marks ---- */
+
+.annotation-highlight.has-note::after {
+  content: "✎";
+  font-size: 0.72em;
+  margin-left: 2px;
+  opacity: 0.65;
+  user-select: none;
+  vertical-align: super;
+}
+
+.annotation-highlight.annotation-kind-todo {
+  background: transparent;
+  border-bottom: 2px dashed rgba(72, 105, 214, 0.55);
+  border-radius: 0;
+  padding: 0;
+}
+
+.annotation-highlight.annotation-kind-todo:hover {
+  background: rgba(72, 105, 214, 0.06);
+  filter: none;
+}
+
+.annotation-highlight.annotation-kind-todo::after {
+  color: #4869d6;
+  content: "☐";
+  font-size: 0.8em;
+  margin-left: 3px;
+  opacity: 0.9;
+  user-select: none;
+  vertical-align: super;
+}
+
+.annotation-highlight.annotation-kind-todo.is-done {
+  border-bottom-color: rgba(124, 141, 161, 0.45);
+  opacity: 0.62;
+}
+
+.annotation-highlight.annotation-kind-todo.is-done::after {
+  color: #7c8da1;
+  content: "☑";
+}
+
+.annotation-item.is-done .anno-item-body {
+  opacity: 0.6;
+  text-decoration: line-through;
+}
+
+.annotation-item.is-done .anno-icon {
+  opacity: 0.6;
+}
+
+.anno-todo-toggle {
+  align-items: center;
+  color: #5a6d84;
+  cursor: pointer;
+  display: inline-flex;
+  font-size: 11px;
+  gap: 6px;
+  line-height: 1.3;
+  width: fit-content;
+}
+
+.anno-todo-toggle input {
+  accent-color: #4869d6;
+  margin: 0;
+}
+
+/* ---- Annotation Editor ---- */
+
+.annotation-editor {
+  background: #ffffff;
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  border-radius: 14px;
+  box-shadow: 0 22px 48px rgba(15, 23, 42, 0.2);
+  display: grid;
+  gap: 10px;
+  max-width: calc(100vw - 16px);
+  padding: 14px;
+  position: fixed;
+  width: 360px;
+  z-index: 320;
+}
+
+.annotation-editor-header {
+  align-items: center;
+  display: flex;
+  gap: 10px;
+  justify-content: space-between;
+}
+
+.annotation-editor-title {
+  align-items: center;
+  color: #172033;
+  display: inline-flex;
+  font-size: 12px;
+  font-weight: 700;
+  gap: 6px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.annotation-editor-icon {
+  color: var(--accent-primary);
+  font-size: 12px;
+}
+
+.annotation-editor-close {
+  background: transparent;
+  border: none;
+  color: #8da0b3;
+  cursor: pointer;
+  font-size: 18px;
+  line-height: 1;
+  min-height: 0;
+  padding: 0 2px;
+}
+
+.annotation-editor-close:hover {
+  color: #243244;
+}
+
+.annotation-editor-quote {
+  background: #f7f9fc;
+  border-left: 3px solid rgba(72, 105, 214, 0.22);
+  border-radius: 8px;
+  color: #4f6278;
+  font-size: 12px;
+  line-height: 1.5;
+  max-height: 86px;
+  overflow: auto;
+  padding: 8px 10px;
+}
+
+.annotation-editor-input {
+  background: #ffffff;
+  border: 1px solid #d9e1ea;
+  border-radius: 10px;
+  color: #243244;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  min-height: 92px;
+  padding: 9px 10px;
+  resize: vertical;
+  width: 100%;
+}
+
+.annotation-editor-input:focus {
+  border-color: #4869d6;
+  box-shadow: 0 0 0 3px rgba(72, 105, 214, 0.14);
+  outline: none;
+}
+
+.annotation-editor-status {
+  align-items: center;
+  color: #4f6278;
+  display: inline-flex;
+  font-size: 12px;
+  gap: 7px;
+}
+
+.annotation-editor-status input {
+  accent-color: #4869d6;
+  margin: 0;
+}
+
+.annotation-editor-colors {
+  display: flex;
+  gap: 7px;
+}
+
+.annotation-editor-swatch {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  cursor: pointer;
+  height: 22px;
+  min-height: 0;
+  padding: 0;
+  width: 22px;
+}
+
+.annotation-editor-swatch.active {
+  border-color: #315bdc;
+  box-shadow: 0 0 0 2px #ffffff inset;
+}
+
+.annotation-editor-error {
+  background: var(--state-danger-bg);
+  border-radius: 8px;
+  color: var(--state-danger-fg);
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 7px 9px;
+}
+
+.annotation-editor-actions {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+}
+
+.annotation-editor-spacer {
+  flex: 1;
+}
+
+.annotation-editor-delete {
+  background: transparent;
+  border-color: rgba(160, 63, 49, 0.24);
+  color: #c0392b;
+  min-height: 32px;
+  padding: 5px 10px;
+}
+
+.annotation-editor-delete:hover {
+  background: #fce4e4;
+}
+
+.annotation-editor-cancel {
+  min-height: 32px;
+  padding: 5px 10px;
+}
+
+.annotation-editor-save {
+  background: #4869d6;
+  border-color: #4869d6;
+  color: #f8fafc;
+  min-height: 32px;
+  padding: 5px 12px;
+}
+
+.annotation-editor-save:hover {
+  background: #315bdc;
+  border-color: #315bdc;
 }
 
 /* ---- Orphan Warning ---- */
@@ -1538,6 +1794,7 @@ h2 {
 :root[data-theme="dark"] .annotation-item,
 :root[data-theme="dark"] .annotation-empty-state,
 :root[data-theme="dark"] .annotation-popup,
+:root[data-theme="dark"] .annotation-editor,
 :root[data-theme="dark"] #annotation-toolbar,
 :root[data-theme="dark"] #ai-dialog,
 :root[data-theme="dark"] .ai-dialog-content,
@@ -1553,10 +1810,43 @@ h2 {
 :root[data-theme="dark"] .reader-meta span,
 :root[data-theme="dark"] .anno-item-ref,
 :root[data-theme="dark"] .annotation-popup-ref,
+:root[data-theme="dark"] .annotation-editor-quote,
+:root[data-theme="dark"] .annotation-editor-input,
 :root[data-theme="dark"] .summary-inline-header,
 :root[data-theme="dark"] .ai-heading-list,
 :root[data-theme="dark"] .ai-dialog-actions button {
   background: var(--bg-soft);
+}
+
+:root[data-theme="dark"] .annotation-editor-title,
+:root[data-theme="dark"] .annotation-editor-input,
+:root[data-theme="dark"] .annotation-editor-status {
+  color: var(--text-body);
+}
+
+:root[data-theme="dark"] .annotation-editor-quote {
+  color: var(--text-muted);
+}
+
+:root[data-theme="dark"] .annotation-editor-swatch.active {
+  box-shadow: 0 0 0 2px var(--bg-panel) inset;
+}
+
+:root[data-theme="dark"] .annotation-highlight.annotation-kind-todo {
+  border-bottom-color: rgba(129, 161, 255, 0.7);
+}
+
+:root[data-theme="dark"] .annotation-highlight.annotation-kind-todo::after {
+  color: #9fb6ff;
+}
+
+:root[data-theme="dark"] .annotation-highlight.annotation-kind-todo.is-done {
+  border-bottom-color: rgba(148, 163, 184, 0.4);
+  opacity: 0.55;
+}
+
+:root[data-theme="dark"] .annotation-highlight.annotation-kind-todo.is-done::after {
+  color: var(--text-faint);
 }
 
 :root[data-theme="dark"] .reader-content th,
