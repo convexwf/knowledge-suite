@@ -11,6 +11,7 @@
     "https://reddit.com/*",
     "https://old.reddit.com/*",
     "https://developers.openai.com/*",
+    "https://mp.weixin.qq.com/*",
     "http://127.0.0.1/*"
   ],
   "background": { "service_worker": "background.js", "type": "module" },
@@ -22,7 +23,8 @@
         "https://www.reddit.com/*",
         "https://reddit.com/*",
         "https://old.reddit.com/*",
-        "https://developers.openai.com/*"
+        "https://developers.openai.com/*",
+        "https://mp.weixin.qq.com/*"
       ],
       "js": ["content.js"],
       "run_at": "document_idle"

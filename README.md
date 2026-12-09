@@ -59,7 +59,7 @@ on request.
 # One-time setup:
 #   chrome://extensions -> enable Developer mode ->
 #   Load unpacked -> apps/knowledge-capture-relay
-# Allow-list is currently https://www.xiaoheihe.cn/*
+# See apps/knowledge-capture-relay/manifest.json for allowed sites.
 
 npm run capture -- https://www.xiaoheihe.cn/app/bbs/link/196383163 --save
 npm run capture -- <url> --quiet

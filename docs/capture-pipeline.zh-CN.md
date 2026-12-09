@@ -201,5 +201,5 @@ Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/capture" -Method Post `
 
 - 评论区只取页面已渲染的部分（约 17–18 条顶级评论、25–26 条回复），正文页没有滚动加载。
 - 稳定判定是"文本长度连续 3 次不变"，偶尔会早 0.1–1 秒，可能少 1 条评论。
-- 目前支持小黑盒和 Reddit。新增站点需要同时改扩展的 `host_permissions`、`content_scripts.matches` 和 `background.js` 里的 `ALLOWED_HOSTS`。
+- 目前支持小黑盒、Reddit、OpenAI Developers 和微信公众号文章域名 `mp.weixin.qq.com`。新增站点需要同时改扩展的 `host_permissions`、`content_scripts.matches` 和 `background.js` 里的 `ALLOWED_HOSTS`，然后在 Chrome 重载扩展。
 - 扩展是开发者模式加载的。Chrome 大版本更新后可能被停用，在 `chrome://extensions` 重新启用即可。
