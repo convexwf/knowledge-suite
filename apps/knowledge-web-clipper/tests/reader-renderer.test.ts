@@ -80,6 +80,7 @@ describe("section-first reader renderer", () => {
       { path: "assets/asset-2", alt: "Two" }
     ];
     const target = document.createElement("main");
+    document.body.append(target);
     await renderDocument(model, target, {
       resolveAsset: async (assetId) => {
         resolved.push(assetId);
@@ -118,6 +119,7 @@ describe("section-first reader renderer", () => {
     }];
 
     const target = document.createElement("main");
+    document.body.append(target);
     await renderDocument(model, target, {
       resolveAssetUrl: async (sourceUrl) => {
         resolved.push(sourceUrl);

@@ -8,10 +8,13 @@
     "apps/*"
   ],
   "scripts": {
+    "prepare": "node scripts/install-git-hooks.mjs",
     "build": "npm run build --workspaces --if-present",
     "check": "npm run check --workspaces --if-present",
     "check:extension": "node scripts/check-extension-build.mjs",
     "test": "npm run test --workspaces --if-present",
+    "prepush:check": "npm run build -w @uknowledge/knowledge-schema && npm run check && npm run test -w @uknowledge/knowledge-schema && npm run test -w @uknowledge/knowledge-local-importer && npm run test -w @uknowledge/knowledge-mcp-server && npm run test -w @uknowledge/knowledge-web-clipper && npm run build:extension && npm run check:extension",
+    "hooks:install": "node scripts/install-git-hooks.mjs",
     "smoke:ingest": "node scripts/smoke-ingest.mjs",
     "smoke:retrieval": "node scripts/smoke-retrieval.mjs",
     "ingest:retrieval-corpus": "node scripts/ingest-retrieval-corpus.mjs",
