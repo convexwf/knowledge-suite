@@ -6,6 +6,7 @@ COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/knowledge-schema/package.json packages/knowledge-schema/package.json
 COPY apps/knowledge-ingest-server/package.json apps/knowledge-ingest-server/package.json
 COPY apps/knowledge-local-importer/package.json apps/knowledge-local-importer/package.json
+COPY scripts/install-git-hooks.mjs scripts/install-git-hooks.mjs
 
 RUN npm ci
 
