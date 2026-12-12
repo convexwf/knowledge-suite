@@ -5,19 +5,22 @@
 // generated from the human-maintained Markdown list with --write-data and is
 // the only input this runner reads; --check-data fails when the document and
 // the data file disagree, so prose edits cannot silently change an import.
-// Entries that point at a site index (blog home, archive, tag page) are
-// skipped by default; collecting a whole blog needs a per-site runner like the
-// ones next to this file.
 //
-// Unlike those runners this one talks to Knowledge Suite directly, because it
-// only needs single pages and no list expansion in a browser:
+// Entries are either single articles or site index pages. An index entry is
+// expanded into that site's articles before importing: the feed the page
+// advertises (RSS/Atom), then common feed paths, then sitemap.xml. Articles
+// older than the site's `since` date are skipped, then the newest `maxPerSite`
+// are kept. A site with no usable listing is reported instead of guessed at;
+// add a `feed` override for it in the data file. Per-host settings live in the
+// data file's "hosts" object instead of in this script.
+//
+// Unlike the per-site runners next to this file this one talks to Knowledge
+// Suite directly, because it only needs single pages and no browser:
 //   relay  – POST /api/capture: the Knowledge Capture Relay extension opens the
 //            page in Chrome and sends the rendered DOM. Needs the host in the
 //            relay allow-list.
 //   fetch  – POST /api/collections/pages with server_fetch: plain HTTP from the server.
 //   auto   – relay when the extension is connected and allows the host, else fetch.
-// Per-host preferences (for example "capture": "relay", "requiresRelay": true)
-// live in the data file's "hosts" object instead of in this script.
 //
 // Usage: node scripts/automation/reading-list-runner.mjs [options]
 //   --check-data         Verify the data file matches the document; import nothing
@@ -26,9 +29,13 @@
 //   --capture <mode>     auto | relay | fetch (default auto)
 //   --collection-by <by> site | section (default site)
 //   --section <text>     Only sections whose title contains <text>
-//   --include-index      Also import site index pages
+//   --site <host>        Only entries on this host
+//   --since <date>       Ignore expanded articles older than this date (default from the data file)
+//   --max-per-site <n>   Keep at most n expanded articles per site (default from the data file)
+//   --no-expand          Skip site index entries instead of expanding them
+//   --overwrite          Re-save articles that already exist (backfills meta dates)
 //   --category <name>    Registered category to save into (default: default)
-//   --limit <n>          Stop after n pages
+//   --limit <n>          Stop after n entries
 //   --server <url>       Knowledge Suite base URL (default $KNOWLEDGE_SERVER_URL or http://127.0.0.1:18765)
 //   --token <token>      API token (default $KNOWLEDGE_TOKEN or dev-token)
 // Exit code: 0 all pages ok, 1 at least one page failed or was rejected.
@@ -45,6 +52,7 @@ import {
   parseReadingList,
   siteOf,
 } from "./lib/reading-list.mjs";
+import { collectListingItems, discoverListing, pathPrefixFor, selectArticles } from "./lib/article-list.mjs";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const suiteRoot = resolve(scriptDir, "../..");
@@ -60,6 +68,7 @@ const DEFAULT_DATA = {
   documentUrl: "https://github.com/convexwf/knowledge-suite/blob/master/docs/agent-risk-finance-reading-list.zh-CN.md",
   collectionPrefix: "阅读清单",
   skipSections: DEFAULT_SKIP_SECTIONS,
+  expand: { since: "2023-01-01", maxPerSite: 200, feeds: {} },
   hosts: {},
   entries: [],
 };
@@ -76,7 +85,11 @@ export function parseArgs(argv) {
     capture: "auto",
     collectionBy: "site",
     section: undefined,
-    includeIndex: false,
+    site: undefined,
+    since: undefined,
+    maxPerSite: undefined,
+    noExpand: false,
+    overwrite: false,
     category: "default",
     limit: undefined,
     server: process.env.KNOWLEDGE_SERVER_URL || "http://127.0.0.1:18765",
@@ -88,10 +101,14 @@ export function parseArgs(argv) {
     if (arg === "--check-data") args.checkData = true;
     else if (arg === "--write-data") args.writeData = true;
     else if (arg === "--dry-run") args.dryRun = true;
-    else if (arg === "--include-index") args.includeIndex = true;
+    else if (arg === "--no-expand") args.noExpand = true;
+    else if (arg === "--overwrite") args.overwrite = true;
     else if (arg === "--capture") args.capture = argv[++index];
     else if (arg === "--collection-by") args.collectionBy = argv[++index];
     else if (arg === "--section") args.section = argv[++index];
+    else if (arg === "--site") args.site = argv[++index];
+    else if (arg === "--since") args.since = argv[++index];
+    else if (arg === "--max-per-site") args.maxPerSite = Number(argv[++index]);
     else if (arg === "--category") args.category = argv[++index];
     else if (arg === "--limit") args.limit = Number(argv[++index]);
     else if (arg === "--server") args.server = argv[++index];
@@ -107,6 +124,12 @@ export function parseArgs(argv) {
   }
   if (args.limit !== undefined && !(Number.isInteger(args.limit) && args.limit > 0)) {
     throw new Error("--limit must be a positive integer");
+  }
+  if (args.maxPerSite !== undefined && !(Number.isInteger(args.maxPerSite) && args.maxPerSite > 0)) {
+    throw new Error("--max-per-site must be a positive integer");
+  }
+  if (args.since !== undefined && Number.isNaN(Date.parse(args.since))) {
+    throw new Error("--since must be a date, for example 2023-01-01");
   }
   args.server = String(args.server).replace(/\/+$/, "");
   return args;
@@ -234,6 +257,14 @@ export function captureModesFor(entry, { capture, relayConnected, hostConfig }) 
   return relayConnected ? ["relay", "fetch"] : ["fetch"];
 }
 
+/** Publish/update times known from the feed or sitemap, sent with the save. */
+export function metaPayload(entry) {
+  const meta = {};
+  if (entry.publishedAt) meta.published_at = entry.publishedAt;
+  if (entry.updatedAt) meta.updated_at = entry.updatedAt;
+  return Object.keys(meta).length > 0 ? { meta } : {};
+}
+
 async function processEntry(api, args, entry, collection, hostConfig, relayConnected) {
   const category = args.category === "default" ? {} : { category: args.category };
   const modes = captureModesFor(entry, { capture: args.capture, relayConnected, hostConfig });
@@ -266,9 +297,9 @@ async function processEntry(api, args, entry, collection, hostConfig, relayConne
     }
 
     const saved = mode === "relay"
-      ? await api("POST", "/api/capture", { url: entry.url, save: true, overwrite: false, collection, ...category })
+      ? await api("POST", "/api/capture", { url: entry.url, save: true, overwrite: args.overwrite, collection, ...category, ...metaPayload(entry) })
       : await api("POST", "/api/collections/pages", {
-        inputMode: "server_fetch", url: entry.url, overwrite: false, collection, ...category,
+        inputMode: "server_fetch", url: entry.url, overwrite: args.overwrite, collection, ...category, ...metaPayload(entry),
       });
     if (!saved.ok) {
       attempts.push({ mode, error: describeFailure(saved) });
@@ -292,16 +323,66 @@ async function processEntry(api, args, entry, collection, hostConfig, relayConne
   return { ok: false, attempts };
 }
 
+/** Effective expansion settings for a site: CLI flags, then host overrides, then defaults. */
+export function expandConfig(data, entry, args) {
+  const host = siteOf(entry.url);
+  const globalConfig = data.expand ?? {};
+  const hostConfig = data.hosts?.[host] ?? {};
+  return {
+    host,
+    hostConfig,
+    since: args.since ?? hostConfig.since ?? globalConfig.since,
+    max: args.maxPerSite ?? hostConfig.maxPerSite ?? globalConfig.maxPerSite,
+    feedUrl: hostConfig.feed ?? globalConfig.feeds?.[host],
+  };
+}
+
+/** Expand a site index entry into its articles, honouring the site's since/max policy. */
+export async function expandSite(entry, data, args, queued) {
+  const config = expandConfig(data, entry, args);
+  const listing = await discoverListing(entry.url, { feedUrl: config.feedUrl });
+  if (!listing.text) {
+    return { ok: false, reason: "no feed or sitemap found; add a feed override in the data file", attempts: listing.attempts };
+  }
+  const items = await collectListingItems(listing);
+  const isSitemap = listing.kind === "sitemap";
+  const selection = selectArticles(items, {
+    since: config.since,
+    max: config.max,
+    site: config.host,
+    pathPrefix: isSitemap ? pathPrefixFor(entry.url) : undefined,
+    strictPaths: isSitemap,
+  });
+  const selected = selection.selected.filter((item) => !queued.has(item.url));
+  return {
+    ok: true,
+    source: listing.url,
+    kind: listing.kind,
+    discovered: items.length,
+    droppedByDate: selection.droppedByDate,
+    undated: selection.undated,
+    truncated: selection.truncated,
+    selected,
+  };
+}
+
 async function run(args, data) {
   await mkdir(runtimeDir, { recursive: true });
   const api = createApi(args);
   const all = data.entries ?? [];
   if (all.length === 0) throw new Error(`No entries in ${DATA_PATH}; run --write-data first.`);
 
-  let entries = all.filter((entry) => args.includeIndex || entry.kind === "article");
+  let entries = all;
   if (args.section) entries = entries.filter((entry) => entry.section.includes(args.section));
+  if (args.site) {
+    const site = args.site.replace(/^www\./, "");
+    entries = entries.filter((entry) => siteOf(entry.url) === site);
+  }
   if (args.limit) entries = entries.slice(0, args.limit);
   if (entries.length === 0) throw new Error("No entries match the given options.");
+  if (entries.every((entry) => entry.kind === "index") && args.noExpand) {
+    throw new Error("All selected entries are site indexes and --no-expand was given.");
+  }
 
   const health = await api("GET", "/api/health");
   if (!health.ok) throw new Error(`Knowledge Suite is not reachable at ${args.server}: ${describeFailure(health)}`);
@@ -320,13 +401,23 @@ async function run(args, data) {
     category: args.category,
     listedLinks: all.length,
     selectedEntries: entries.length,
-    skippedIndexPages: args.includeIndex ? 0 : all.filter((entry) => entry.kind === "index").length,
+    indexEntries: entries.filter((entry) => entry.kind === "index").length,
+    noExpand: args.noExpand,
+    since: args.since ?? data.expand?.since,
+    maxPerSite: args.maxPerSite ?? data.expand?.maxPerSite,
   });
 
+  // Explicit article links are queued first so an expanded site does not save
+  // them a second time under a different title.
+  const queued = new Set(entries.filter((entry) => entry.kind !== "index").map((entry) => entry.url));
   const orderByCollection = new Map();
   const failures = [];
+  const siteFailures = [];
   const counts = {};
-  for (const entry of entries) {
+  let processed = 0;
+
+  const saveEntry = async (entry) => {
+    processed += 1;
     const key = collectionKey(entry, args.collectionBy);
     const orderIndex = orderByCollection.get(key) ?? 0;
     orderByCollection.set(key, orderIndex + 1);
@@ -354,22 +445,78 @@ async function run(args, data) {
         title: result.title,
         chars: result.chars,
         collectionId: result.collectionId,
+        ...(entry.expandedFrom ? { expandedFrom: entry.expandedFrom } : {}),
         ...(result.attempts.length ? { earlierAttempts: result.attempts } : {}),
       });
     } else {
       failures.push({ url: entry.url, section: entry.section, attempts: result.attempts });
-      await writeLog("warn", "article_failed", { url: entry.url, section: entry.section, attempts: result.attempts });
+      await writeLog("warn", "article_failed", {
+        url: entry.url,
+        section: entry.section,
+        ...(entry.expandedFrom ? { expandedFrom: entry.expandedFrom } : {}),
+        attempts: result.attempts,
+      });
+    }
+  };
+
+  for (const entry of entries) {
+    if (entry.kind !== "index") {
+      await saveEntry(entry);
+      continue;
+    }
+    if (args.noExpand) {
+      await writeLog("info", "site_skipped", { url: entry.url, reason: "--no-expand" });
+      continue;
+    }
+    let expansion;
+    try {
+      expansion = await expandSite(entry, data, args, queued);
+    } catch (error) {
+      expansion = { ok: false, reason: String(error?.message ?? error).slice(0, 300) };
+    }
+    if (!expansion.ok) {
+      siteFailures.push({ url: entry.url, reason: expansion.reason, attempts: expansion.attempts });
+      await writeLog("warn", "site_expand_failed", {
+        url: entry.url,
+        reason: expansion.reason,
+        ...(expansion.attempts ? { attempts: expansion.attempts } : {}),
+      });
+      continue;
+    }
+    await writeLog("info", "site_expanded", {
+      url: entry.url,
+      source: expansion.source,
+      listingKind: expansion.kind,
+      discovered: expansion.discovered,
+      droppedByDate: expansion.droppedByDate,
+      undated: expansion.undated,
+      truncated: expansion.truncated,
+      selected: expansion.selected.length,
+    });
+    for (const item of expansion.selected) {
+      queued.add(item.url);
+      await saveEntry({
+        ...entry,
+        url: item.url,
+        title: undefined,
+        kind: "article",
+        publishedAt: item.publishedAt,
+        updatedAt: item.updatedAt,
+        expandedFrom: entry.url,
+      });
     }
   }
 
-  await writeLog(failures.length ? "warn" : "info", args.dryRun ? "dry_run_complete" : "run_complete", {
-    entries: entries.length,
+  await writeLog((failures.length || siteFailures.length) ? "warn" : "info", args.dryRun ? "dry_run_complete" : "run_complete", {
+    entries: processed,
     collections: orderByCollection.size,
     ...counts,
     failures: failures.length,
     failedUrls: failures.map((failure) => failure.url),
+    siteFailures: siteFailures.length,
+    failedSites: siteFailures.map((failure) => failure.url),
   });
-  return failures.length ? 1 : 0;
+  return (failures.length || siteFailures.length) ? 1 : 0;
 }
 
 const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);

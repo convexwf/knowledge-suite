@@ -101,6 +101,8 @@ export function compareReadingListData(data, entries, { skipSections = DEFAULT_S
   };
 }
 
+export const DEFAULT_EXPAND = { since: "2023-01-01", maxPerSite: 200, feeds: {} };
+
 /** Data file contents built from the document, keeping externally tuned settings. */
 export function buildReadingListData({ markdown, previous, document, documentUrl, source, collectionPrefix, skipSections }) {
   const sections = skipSections ?? previous?.skipSections ?? DEFAULT_SKIP_SECTIONS;
@@ -111,6 +113,7 @@ export function buildReadingListData({ markdown, previous, document, documentUrl
     documentUrl,
     collectionPrefix: collectionPrefix ?? previous?.collectionPrefix ?? "阅读清单",
     skipSections: sections,
+    expand: previous?.expand ?? DEFAULT_EXPAND,
     hosts: previous?.hosts ?? {},
     entries: parseReadingList(markdown, { skipSections: sections }),
   };

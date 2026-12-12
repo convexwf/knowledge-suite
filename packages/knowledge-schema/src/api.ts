@@ -55,11 +55,20 @@ export const KnowledgeCollectionTargetSchema = z.object({
 });
 export type KnowledgeCollectionTarget = z.infer<typeof KnowledgeCollectionTargetSchema>;
 
+// Dates supplied by a caller that already knows them (for example a feed or
+// sitemap used by the reading-list runner); they override parsed values.
+export const CaptureMetaOverrideSchema = z.object({
+  published_at: z.string().datetime().nullable().optional(),
+  updated_at: z.string().datetime().nullable().optional()
+});
+export type CaptureMetaOverride = z.infer<typeof CaptureMetaOverrideSchema>;
+
 const KnowledgeCaptureSaveOptionsSchema = z.object({
   candidateId: z.string().optional(),
   overwrite: z.boolean().optional(),
   category: z.string().min(1).max(64).optional(),
-  collection: KnowledgeCollectionTargetSchema.optional()
+  collection: KnowledgeCollectionTargetSchema.optional(),
+  meta: CaptureMetaOverrideSchema.optional()
 });
 
 export const KnowledgeCaptureSaveRequestSchema = z.discriminatedUnion("inputMode", [

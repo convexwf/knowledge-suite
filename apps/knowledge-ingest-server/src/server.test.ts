@@ -2398,6 +2398,53 @@ describe("knowledge ingest server", () => {
     });
     await app.close();
   });
+
+  it("lets callers supply publish and update dates for the saved document", async () => {
+    const app = await buildServer({
+      host: "127.0.0.1",
+      port: 0,
+      token: "test-token",
+      storeRoot,
+      fetchTimeoutMs: 1000,
+      maxHtmlBytes: 1024 * 1024
+    });
+    const saved = await app.inject({
+      method: "POST",
+      url: "/api/ingest/save",
+      headers: { authorization: "Bearer test-token" },
+      payload: {
+        inputMode: "browser_html",
+        snapshot: {
+          pageUrl: "https://example.com/dates/article",
+          pageTitle: "Dated Article",
+          html,
+          capturedAt: "2026-11-22T03:00:00.000Z",
+          meta: {}
+        },
+        meta: {
+          published_at: "2024-05-01T00:00:00.000Z",
+          updated_at: "2024-06-01T00:00:00.000Z"
+        }
+      }
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json().document.meta).toMatchObject({
+      published_at: "2024-05-01T00:00:00.000Z",
+      updated_at: "2024-06-01T00:00:00.000Z"
+    });
+
+    const detail = await app.inject({
+      method: "GET",
+      url: `/api/items/${encodeURIComponent(saved.json().status.itemId as string)}`,
+      headers: { authorization: "Bearer test-token" }
+    });
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json().document.meta).toMatchObject({
+      published_at: "2024-05-01T00:00:00.000Z",
+      updated_at: "2024-06-01T00:00:00.000Z"
+    });
+    await app.close();
+  });
 });
 
 async function waitForBatchJob(app: FastifyInstance, jobId: string): Promise<{

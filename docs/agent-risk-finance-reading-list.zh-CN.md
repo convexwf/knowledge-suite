@@ -204,7 +204,7 @@ Yuanchaofa 的当前正文由通用 Defuddle 选中，主体可用，但重复�
 
 标题方面有三处小问题，与抓取方式无关：`bigquant.com` 取到正文第一个小标题而不是页面标题"量化回测指南"；`ricequant.com` 的标题末尾带一个零宽空格；`tech.meituan.com` 的标题带站点名后缀。
 
-结论：这批文章页绝大多数是静态页面，`server_fetch` 已经足够，不需要为它们扩大 Relay 白名单。需要浏览器渲染的只有 BigQuant 一个站点。[`scripts/automation/reading-list-runner.mjs`](../scripts/automation/reading-list-runner.mjs) 据此实现：Relay 已连接且允许该站点时用 Relay，否则用 `server_fetch`；对 BigQuant 的 `server_fetch` 结果会给出"正文不完整"的警告。50 个站点入口页（博客首页、归档、标签页）没有纳入比对，runner 默认也跳过它们。
+结论：这批文章页绝大多数是静态页面，`server_fetch` 已经足够，不需要为它们扩大 Relay 白名单。需要浏览器渲染的只有 BigQuant 一个站点。[`scripts/automation/reading-list-runner.mjs`](../scripts/automation/reading-list-runner.mjs) 据此实现：Relay 已连接且允许该站点时用 Relay，否则用 `server_fetch`；对 BigQuant 的 `server_fetch` 结果会给出"正文不完整"的警告。50 个站点入口页（博客首页、归档、标签页）没有纳入正文比对；runner 会把入口页展开成该站的文章列表，优先用页面声明的 RSS/Atom，其次用 sitemap，只保留 `expand.since`（默认 2023-01-01）之后的文章，每站最多 `expand.maxPerSite`（默认 200）篇。
 
 ### Relay 与 CDP 的区别
 

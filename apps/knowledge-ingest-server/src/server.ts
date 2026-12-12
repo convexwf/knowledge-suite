@@ -9,6 +9,7 @@ import {
   BatchJobCreateRequestSchema,
   CollectionPageSaveRequestSchema,
   BatchJobItem,
+  CaptureMetaOverrideSchema,
   GitHubMarkdownImportResponse,
   GitHubMarkdownRefreshResponse,
   GitHubMarkdownScanResponse,
@@ -383,6 +384,13 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
 
     const resolved = await resolveKnowledgeCaptureInput(input, effectiveConfig);
     const parsed = await parsePage(resolved, { selectedCandidateId: input.candidateId });
+    if (input.meta) {
+      parsed.document.meta = {
+        ...parsed.document.meta,
+        ...(input.meta.published_at !== undefined ? { published_at: input.meta.published_at } : {}),
+        ...(input.meta.updated_at !== undefined ? { updated_at: input.meta.updated_at } : {})
+      };
+    }
     const markdown = documentToMarkdown(parsed.document);
     const collection = collectionTarget
       ? await store.upsertCollection({
@@ -453,6 +461,7 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
     keepOpen: z.boolean().optional(),
     tabId: z.number().int().positive().optional(),
     collection: KnowledgeCollectionTargetSchema.optional(),
+    meta: CaptureMetaOverrideSchema.optional(),
     scope: z.object({
       sameOrigin: z.boolean().optional(),
       pathPrefix: z.string().optional(),
@@ -520,7 +529,8 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
         candidateId: body.candidateId,
         overwrite: body.overwrite,
         category: body.category,
-        collection: body.collection
+        collection: body.collection,
+        meta: body.meta
       })
       : await runPreview(input);
 

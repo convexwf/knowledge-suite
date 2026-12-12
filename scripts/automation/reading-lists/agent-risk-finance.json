@@ -10,6 +10,11 @@
     "整理口径",
     "Knowledge 与 adapter 评估"
   ],
+  "expand": {
+    "since": "2023-01-01",
+    "maxPerSite": 200,
+    "feeds": {}
+  },
   "hosts": {
     "bigquant.com": {
       "capture": "relay",
