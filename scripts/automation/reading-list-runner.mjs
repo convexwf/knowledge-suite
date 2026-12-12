@@ -8,11 +8,20 @@
 //
 // Entries are either single articles or site index pages. An index entry is
 // expanded into that site's articles before importing: the feed the page
-// advertises (RSS/Atom), then common feed paths, then sitemap.xml. Articles
-// older than the site's `since` date are skipped, then the newest `maxPerSite`
-// are kept. A site with no usable listing is reported instead of guessed at;
-// add a `feed` override for it in the data file. Per-host settings live in the
-// data file's "hosts" object instead of in this script.
+// advertises (RSS/Atom), then common feed paths, then sitemap.xml, and finally
+// the links on the page itself. Everything except feeds is scoped to the index
+// page's path so navigation does not become an article. Articles older than the
+// site's `since` date are skipped, then the newest `maxPerSite` are kept.
+//
+// Per-host settings live in the data file's "hosts" object instead of in this
+// script:
+//   feed: "https://…"     explicit listing for sites without autodiscovery
+//   aliases: ["old.com"]  accept links on a domain the site moved to
+//   expand: false         import the index page itself (changelogs, docs trees)
+//   expand: "skip"        skip the entry (no machine-readable listing at all)
+//   since / maxPerSite    per-site overrides of the expand defaults
+// A site with no usable listing is reported (site_expand_failed) instead of
+// guessed at.
 //
 // Unlike the per-site runners next to this file this one talks to Knowledge
 // Suite directly, because it only needs single pages and no browser:
@@ -52,7 +61,7 @@ import {
   parseReadingList,
   siteOf,
 } from "./lib/reading-list.mjs";
-import { collectListingItems, discoverListing, pathPrefixFor, selectArticles } from "./lib/article-list.mjs";
+import { collectListingItems, discoverListing, parseHtmlLinks, pathPrefixFor, selectArticles, fetchText } from "./lib/article-list.mjs";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const suiteRoot = resolve(scriptDir, "../..");
@@ -331,6 +340,13 @@ export function expandConfig(data, entry, args) {
   return {
     host,
     hostConfig,
+    // Hosts whose listing is not an article list (changelogs, docs trees) are
+    // imported as a single page instead of being expanded.
+    disabled: hostConfig.expand === false,
+    // Sites with no machine-readable listing at all are skipped with a log line.
+    skip: hostConfig.expand === "skip",
+    // Domains that serve the same site under another name (e.g. after a move).
+    aliases: Array.isArray(hostConfig.aliases) ? hostConfig.aliases : [],
     since: args.since ?? hostConfig.since ?? globalConfig.since,
     max: args.maxPerSite ?? hostConfig.maxPerSite ?? globalConfig.maxPerSite,
     feedUrl: hostConfig.feed ?? globalConfig.feeds?.[host],
@@ -345,19 +361,49 @@ export async function expandSite(entry, data, args, queued) {
     return { ok: false, reason: "no feed or sitemap found; add a feed override in the data file", attempts: listing.attempts };
   }
   const items = await collectListingItems(listing);
-  const isSitemap = listing.kind === "sitemap";
-  const selection = selectArticles(items, {
+  // Feeds list articles directly; sitemaps and raw page links also contain
+  // navigation, so they are scoped to the index page's path.
+  const strictPaths = listing.kind !== "feed";
+  let selection = selectArticles(items, {
     since: config.since,
     max: config.max,
     site: config.host,
-    pathPrefix: isSitemap ? pathPrefixFor(entry.url) : undefined,
-    strictPaths: isSitemap,
+    siteAliases: config.aliases,
+    pathPrefix: strictPaths ? pathPrefixFor(entry.url) : undefined,
+    strictPaths,
   });
+  let source = listing.url;
+  let kind = listing.kind;
+  let fallback;
+  if (selection.selected.length === 0 && kind !== "html") {
+    // The site's sitemap exists but does not cover the listing section (a
+    // marketing sitemap, for example); page links are the last resort.
+    try {
+      const html = await fetchText(entry.url);
+      const pageSelection = selectArticles(parseHtmlLinks(html, entry.url), {
+        since: config.since,
+        max: config.max,
+        site: config.host,
+        siteAliases: config.aliases,
+        pathPrefix: pathPrefixFor(entry.url),
+        strictPaths: true,
+      });
+      if (pageSelection.selected.length > 0) {
+        selection = pageSelection;
+        source = entry.url;
+        kind = "html";
+        fallback = "page-links";
+      }
+    } catch {
+      // keep the original (empty) selection
+    }
+  }
   const selected = selection.selected.filter((item) => !queued.has(item.url));
   return {
     ok: true,
-    source: listing.url,
-    kind: listing.kind,
+    source,
+    kind,
+    fallback,
     discovered: items.length,
     droppedByDate: selection.droppedByDate,
     undated: selection.undated,
@@ -468,6 +514,17 @@ async function run(args, data) {
       await writeLog("info", "site_skipped", { url: entry.url, reason: "--no-expand" });
       continue;
     }
+    const config = expandConfig(data, entry, args);
+    if (config.skip) {
+      await writeLog("info", "site_skipped", { url: entry.url, reason: "hosts.<host>.expand=skip" });
+      continue;
+    }
+    if (config.disabled) {
+      // Changelogs and docs trees are the content themselves; import the page.
+      await writeLog("info", "site_page_imported", { url: entry.url, reason: "hosts.<host>.expand=false" });
+      await saveEntry({ ...entry, kind: "article" });
+      continue;
+    }
     let expansion;
     try {
       expansion = await expandSite(entry, data, args, queued);
@@ -487,6 +544,7 @@ async function run(args, data) {
       url: entry.url,
       source: expansion.source,
       listingKind: expansion.kind,
+      ...(expansion.fallback ? { fallback: expansion.fallback } : {}),
       discovered: expansion.discovered,
       droppedByDate: expansion.droppedByDate,
       undated: expansion.undated,

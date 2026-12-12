@@ -20,6 +20,18 @@
       "capture": "relay",
       "requiresRelay": true,
       "note": "正文由浏览器渲染，server_fetch 只能拿到部分正文"
+    },
+    "baoyu.ai": {
+      "aliases": ["baoyu.io"],
+      "note": "站点已迁移到 baoyu.io，feed 里的链接用新域名"
+    },
+    "api-docs.deepseek.com": {
+      "expand": false,
+      "note": "更新日志页本身就是内容，站点没有按文章的列表"
+    },
+    "seed.bytedance.com": {
+      "expand": "skip",
+      "note": "列表由脚本渲染，页面、feed、sitemap 都没有文章链接，暂不展开"
     }
   },
   "entries": [

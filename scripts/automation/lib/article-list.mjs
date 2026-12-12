@@ -39,6 +39,21 @@ export function sameSite(a, b) {
   return host(a) === host(b);
 }
 
+export function hostOf(value) {
+  return new URL(value).hostname.replace(/^www\./, "");
+}
+
+/** Sites that serve their app shell (HTML) for unknown paths still answer /feed.xml with 200. */
+export function looksLikeFeed(text) {
+  const head = text.slice(0, 4096);
+  return /<(rss|feed|rdf:RDF)\b/i.test(head);
+}
+
+export function looksLikeSitemap(text) {
+  const head = text.slice(0, 4096);
+  return /<(urlset|sitemapindex)\b/i.test(head);
+}
+
 /** Feed URL declared by the index page via <link rel="alternate">, if any. */
 export function discoverFeedUrl(html, baseUrl) {
   for (const match of html.matchAll(/<link\b[^>]*>/gi)) {
@@ -164,14 +179,15 @@ export function isExcludedPath(pathname) {
  * to sit under the index page's path and skips listing-style pages; feeds list
  * articles directly and are trusted as-is.
  */
-export function selectArticles(items, { since, max, site, pathPrefix, strictPaths = false }) {
+export function selectArticles(items, { since, max, site, siteAliases = [], pathPrefix, strictPaths = false }) {
   const seen = new Set();
   const kept = [];
   let droppedByDate = 0;
   let undated = 0;
   const sinceTime = since ? Date.parse(since) : undefined;
+  const allowedHosts = new Set([site, ...siteAliases].filter(Boolean).map((value) => value.replace(/^www\./, "")));
   for (const item of items) {
-    if (site && !sameSite(item.url, `https://${site}/`)) continue;
+    if (allowedHosts.size > 0 && !allowedHosts.has(hostOf(item.url))) continue;
     const url = new URL(item.url);
     if (isExcludedPath(url.pathname)) continue;
     if (strictPaths) {
@@ -239,6 +255,11 @@ export async function discoverListing(indexUrl, { feedUrl, fetchImpl = fetch, ti
   const tryFetch = async (url, kind) => {
     try {
       const text = await fetchText(url, { fetchImpl, ...(timeoutMs ? { timeoutMs } : {}) });
+      const valid = kind === "sitemap" ? looksLikeSitemap(text) : looksLikeFeed(text);
+      if (!valid) {
+        attempts.push({ url, skipped: `not a ${kind}` });
+        return undefined;
+      }
       return { url: new URL(url).toString(), kind, text };
     } catch (error) {
       attempts.push({ url, error: String(error?.message ?? error) });
@@ -251,15 +272,16 @@ export async function discoverListing(indexUrl, { feedUrl, fetchImpl = fetch, ti
     if (found) return { ...found, attempts };
   }
 
+  let pageHtml;
   try {
-    const html = await fetchText(indexUrl, { fetchImpl, ...(timeoutMs ? { timeoutMs } : {}) });
-    const discovered = discoverFeedUrl(html, indexUrl);
+    pageHtml = await fetchText(indexUrl, { fetchImpl, ...(timeoutMs ? { timeoutMs } : {}) });
+    const discovered = discoverFeedUrl(pageHtml, indexUrl);
     attempts.push({ url: indexUrl, discovered: discovered ?? null });
     if (discovered) {
       const found = await tryFetch(discovered, "feed");
       if (found) return { ...found, attempts };
     }
-    const sitemap = discoverSitemapUrl(html, indexUrl);
+    const sitemap = discoverSitemapUrl(pageHtml, indexUrl);
     if (sitemap) {
       const found = await tryFetch(sitemap, "sitemap");
       if (found) return { ...found, attempts };
@@ -276,6 +298,9 @@ export async function discoverListing(indexUrl, { feedUrl, fetchImpl = fetch, ti
     const found = await tryFetch(new URL(path, `${origin}/`).toString(), "sitemap");
     if (found) return { ...found, attempts };
   }
+  // No feed or sitemap: fall back to the links on the page itself. They are
+  // still path-scoped before import, so navigation does not become articles.
+  if (pageHtml) return { url: indexUrl, kind: "html", text: pageHtml, attempts };
   return { attempts };
 }
 
@@ -291,8 +316,22 @@ export function discoverSitemapUrl(html, baseUrl) {
   }
 }
 
+/**
+ * Last-resort listing: links on the index page itself. Used only when the site
+ * has no feed or sitemap, and always combined with the strict path scoping in
+ * selectArticles, so navigation links do not become articles.
+ */
+export function parseHtmlLinks(html, baseUrl) {
+  const items = [];
+  for (const match of html.matchAll(/<a\b[^>]*\bhref=["']([^"'#]+)["']/gi)) {
+    pushItem(items, match[1], baseUrl, {});
+  }
+  return items;
+}
+
 /** Parse a listing document into article links, according to its kind. */
 export function parseListing(text, { kind, baseUrl }) {
+  if (kind === "html") return parseHtmlLinks(text, baseUrl);
   const isSitemap = kind === "sitemap" || /<urlset\b/i.test(text);
   return isSitemap ? parseSitemap(text, baseUrl) : parseFeed(text, baseUrl);
 }

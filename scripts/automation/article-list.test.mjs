@@ -156,6 +156,14 @@ describe("selectArticles", () => {
     expect(result.selected).toHaveLength(1);
   });
 
+  it("accepts alias hosts for sites that moved domains", () => {
+    const result = selectArticles([
+      { url: "https://baoyu.io/blog/a", publishedAt: "2024-01-01T00:00:00.000Z" },
+      { url: "https://elsewhere.com/blog/b", publishedAt: "2024-01-01T00:00:00.000Z" },
+    ], { max: 10, site: "baoyu.ai", siteAliases: ["baoyu.io"] });
+    expect(result.selected.map((item) => item.url)).toEqual(["https://baoyu.io/blog/a"]);
+  });
+
   it("scopes sitemap entries to the index page path and skips listing pages", () => {
     const items = [
       { url: "https://example.com/blog/a", updatedAt: "2024-01-01T00:00:00.000Z" },
@@ -205,6 +213,38 @@ describe("discoverListing", () => {
       feedUrl: "https://example.com/feed.xml",
     });
     expect(listing.url).toBe("https://example.com/feed.xml");
+  });
+
+  it("skips candidates that answer with an HTML app shell", async () => {
+    const appShell = "<!doctype html><html><body>app</body></html>";
+    const listing = await discoverListing("https://example.com/blog/", {
+      fetchImpl: async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/blog/" || path === "/sitemap.xml") {
+          return { ok: true, status: 200, text: async () => (path === "/sitemap.xml" ? sitemap : appShell) };
+        }
+        return { ok: true, status: 200, text: async () => appShell };
+      },
+    });
+    expect(listing.kind).toBe("sitemap");
+    expect(listing.url).toBe("https://example.com/sitemap.xml");
+  });
+
+  it("falls back to the page's own links when nothing else exists", async () => {
+    const page = `<a href="/blog/alpha">Alpha</a>`;
+    const listing = await discoverListing("https://example.com/blog/", {
+      fetchImpl: async (url) => {
+        if (new URL(url).pathname === "/blog/") return { ok: true, status: 200, text: async () => page };
+        return { ok: false, status: 404, text: async () => "" };
+      },
+    });
+    expect(listing.kind).toBe("html");
+    expect(selectArticles(parseListing(listing.text, { kind: "html", baseUrl: listing.url }), {
+      max: 10,
+      site: "example.com",
+      pathPrefix: "/blog/",
+      strictPaths: true,
+    }).selected.map((item) => item.url)).toEqual(["https://example.com/blog/alpha"]);
   });
 
   it("reports when no listing can be found", async () => {
