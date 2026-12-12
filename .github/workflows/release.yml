@@ -95,6 +95,9 @@ jobs:
       - name: Test workspaces
         run: npm test
 
+      - name: Test automation scripts
+        run: npm run automation:test
+
       - name: Build extension
         run: npm run build:extension
 
