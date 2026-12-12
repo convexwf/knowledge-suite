@@ -26,6 +26,7 @@ import {
   KnowledgeItemDeleteMode,
   KnowledgeItemDeleteResult,
   KnowledgeItemDetailResult,
+  ReaderBootstrapResult,
   KnowledgeItemListResult,
   KnowledgeCategoryListResult,
   KnowledgeSearchResponse,
@@ -95,9 +96,27 @@ export interface KnowledgeApiClient {
     pageSize: number;
     total: number;
   }>;
+  readerListBootstrap(filters?: {
+    sourceType?: KnowledgeSourceType | "collection";
+    tag?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<{
+    entries: Array<
+      | { kind: "standalone"; item: KnowledgeItem }
+      | { kind: "collection"; collection: CollectionSummary }
+    >;
+    page: number;
+    pageSize: number;
+    total: number;
+    tags: Array<{ tag: string; count: number }>;
+    categories: string[];
+    defaultCategory: "default";
+  }>;
   listTags(category?: string): Promise<{ tags: Array<{ tag: string; count: number }> }>;
   search(query: string, filters?: { limit?: number; category?: string }): Promise<KnowledgeSearchResponse>;
   item(itemId: string): Promise<KnowledgeItemDetailResult>;
+  readerBootstrap(itemId: string, etag?: string): Promise<ConditionalApiResponse<ReaderBootstrapResult>>;
   updateReadingProgress(itemId: string, sectionId: string | null, expectedRevision: number): Promise<ReadingProgressUpdateResult>;
   importEpub(body: {
     file: File;
@@ -125,6 +144,7 @@ export interface KnowledgeApiClient {
   document(docId: string): Promise<KnowledgeDocument>;
   documentOutline(docId: string): Promise<DocumentOutlineResult>;
   documentMarkdown(docId: string): Promise<string>;
+  assetBlob(assetId: string): Promise<Blob>;
   assetBlobUrl(assetId: string): Promise<string>;
   githubAssetBlobUrl(sourceUrl: string): Promise<string>;
   deleteByUrl(url: string, mode?: KnowledgeItemDeleteMode): Promise<KnowledgeDeleteByUrlResult>;
@@ -171,6 +191,12 @@ export interface KnowledgeApiClient {
   createItemAITask(itemId: string, body: AIAnnotationGenerateRequest): Promise<TaskState>;
   getTask(taskId: string): Promise<TaskState>;
   cancelTask(taskId: string): Promise<{ cancelled: boolean; task_id: string; completed: number }>;
+}
+
+export interface ConditionalApiResponse<T> {
+  notModified: boolean;
+  data?: T;
+  etag?: string;
 }
 
 export function createKnowledgeApiClient(settings: ExtensionSettings, category = "default"): KnowledgeApiClient {
@@ -298,6 +324,25 @@ export function createKnowledgeApiClient(settings: ExtensionSettings, category =
         options
       );
     },
+    readerListBootstrap: (filters = {}) => {
+      const params = new URLSearchParams();
+      if (filters.sourceType) params.set("sourceType", filters.sourceType);
+      if (filters.tag) params.set("tag", filters.tag);
+      if (filters.page != null) params.set("page", String(filters.page));
+      if (filters.pageSize != null) params.set("pageSize", String(filters.pageSize));
+      return request<{
+        entries: Array<
+          | { kind: "standalone"; item: KnowledgeItem }
+          | { kind: "collection"; collection: CollectionSummary }
+        >;
+        page: number;
+        pageSize: number;
+        total: number;
+        tags: Array<{ tag: string; count: number }>;
+        categories: string[];
+        defaultCategory: "default";
+      }>(baseUrl, settings.token, "GET", `/api/reader-list/bootstrap?${params.toString()}`, undefined, options);
+    },
     listTags: (category) => {
       const params = new URLSearchParams();
       if (category) params.set("category", category);
@@ -329,6 +374,13 @@ export function createKnowledgeApiClient(settings: ExtensionSettings, category =
       "GET",
       `/api/items/${encodeURIComponent(itemId)}`,
       undefined,
+      options
+    ),
+    readerBootstrap: (itemId, etag) => requestConditionalJson<ReaderBootstrapResult>(
+      baseUrl,
+      settings.token,
+      `/api/reader/${encodeURIComponent(itemId)}/bootstrap`,
+      etag,
       options
     ),
     updateReadingProgress: (itemId, sectionId, expectedRevision) => request<ReadingProgressUpdateResult>(
@@ -443,6 +495,12 @@ export function createKnowledgeApiClient(settings: ExtensionSettings, category =
       baseUrl,
       settings.token,
       `/api/documents/${encodeURIComponent(docId)}/markdown`,
+      options
+    ),
+    assetBlob: (assetId) => requestBlob(
+      baseUrl,
+      settings.token,
+      `/api/assets/${encodeURIComponent(assetId)}`,
       options
     ),
     assetBlobUrl: async (assetId) => {
@@ -650,6 +708,57 @@ export function createKnowledgeApiClient(settings: ExtensionSettings, category =
       undefined,
       options
     ),
+  };
+}
+
+async function requestConditionalJson<T>(
+  baseUrl: string,
+  token: string,
+  path: string,
+  etag?: string,
+  options?: { timeoutMs: number; signal?: AbortSignal; category?: string }
+): Promise<ConditionalApiResponse<T>> {
+  const abortController = new AbortController();
+  const timeout = globalThis.setTimeout(() => abortController.abort(), options?.timeoutMs ?? 15000);
+  const externalSignal = options?.signal;
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      globalThis.clearTimeout(timeout);
+      throw new DOMException("Aborted", "AbortError");
+    }
+    externalSignal.addEventListener("abort", () => abortController.abort(), { once: true });
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}${categoryScopedPath(path, options?.category)}`, {
+      method: "GET",
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(etag ? { "if-none-match": etag } : {})
+      },
+      signal: abortController.signal
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw new Error(`Request timed out after ${options?.timeoutMs ?? 15000}ms`);
+    }
+    throw error;
+  } finally {
+    globalThis.clearTimeout(timeout);
+  }
+
+  if (response.status === 304) {
+    return { notModified: true, etag: response.headers.get("etag") ?? etag };
+  }
+  if (!response.ok) {
+    const responseText = await response.text();
+    throw new Error(`${response.status} ${response.statusText}: ${responseText}`);
+  }
+  return {
+    notModified: false,
+    data: await response.json() as T,
+    etag: response.headers.get("etag") ?? undefined
   };
 }
 

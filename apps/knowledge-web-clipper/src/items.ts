@@ -12,6 +12,7 @@ import { bindThemeModePreference } from "./theme.js";
 import { hasServerProfileChange, renderServerProfileOptions } from "./server-profiles.js";
 import { openKnowledgePage } from "./tabs.js";
 import { parseGitHubMarkdownUrl } from "./github-markdown-url.js";
+import { getCachedList, getReaderCacheScope, putCachedList } from "./reader-cache.js";
 import {
   CollectionDetail,
   GitHubMarkdownRequest,
@@ -79,6 +80,7 @@ const searchForm = mustGet<HTMLFormElement>("search-form");
 const searchInput = mustGet<HTMLInputElement>("search-input");
 const clearSearchButton = mustGet<HTMLButtonElement>("clear-search");
 const searchStatus = mustGet<HTMLElement>("search-status");
+const listRefreshStatus = mustGet<HTMLElement>("list-refresh-status");
 const selectAll = mustGet<HTMLInputElement>("select-all");
 const selectCount = mustGet<HTMLElement>("select-count");
 const batchBar = mustGet<HTMLElement>("batch-bar");
@@ -120,6 +122,15 @@ const focusCollectionId = query.get("collectionId") || "";
 const collectionDetailCache = new Map<string, Promise<CollectionDetail>>();
 let refreshGeneration = 0;
 let profileReloadPromise: Promise<void> | undefined;
+
+interface CachedListView {
+  entries: ReaderListEntry[];
+  page: number;
+  pageSize: number;
+  total: number;
+  tags: Array<{ tag: string; count: number }>;
+  categories: string[];
+}
 
 renderServerProfileOptions(serverProfileSelect, settings);
 
@@ -632,61 +643,162 @@ async function refreshItems(): Promise<void> {
   let requestClient = client;
   const requestLimit = settings.savedListLimit;
   refreshButton.disabled = true;
-  itemList.replaceChildren(loadingNode());
-  pagination.hidden = true;
-  pagination.replaceChildren();
   collectionDetailCache.clear();
-  try {
-    const categoriesResult = await requestClient.categories();
+  let cacheKey = activeSearchQuery ? undefined : buildListCacheKey();
+  let hasDisplayedResults = itemList.childElementCount > 0;
+  let hasMatchingCache = false;
+  if (!activeSearchQuery && cacheKey) {
+    const cached = await getCachedList<CachedListView>(cacheKey);
     if (generation !== refreshGeneration) return;
-    availableCategories = categoriesResult.categories;
-    if (!availableCategories.includes(activeCategoryFilter)) {
-      activeCategoryFilter = categoriesResult.defaultCategory;
-      client = createKnowledgeApiClient(settings, activeCategoryFilter);
-      requestClient = client;
-      activePage = 1;
-      const url = new URL(globalThis.location.href);
-      url.searchParams.delete("category");
-      url.searchParams.delete("page");
-      globalThis.history.replaceState(null, "", url);
+    if (cached) {
+      hasMatchingCache = true;
+      availableCategories = cached.value.categories;
+      availableTags = cached.value.tags;
+      renderFilterBar();
+      renderCachedListView(cached.value);
+      hasDisplayedResults = true;
+      listRefreshStatus.hidden = false;
+      listRefreshStatus.textContent = "Showing saved results · updating in the background…";
     }
-    const categoryParam = activeCategoryFilter;
-    const listRequest = activeSearchQuery
-      ? requestClient.search(activeSearchQuery, { limit: requestLimit, category: categoryParam })
-      : requestClient.listReaderEntries({
+  }
+  if (!hasDisplayedResults) itemList.replaceChildren(loadingNode());
+  if (activeSearchQuery) {
+    listRefreshStatus.hidden = true;
+    listRefreshStatus.textContent = "";
+  } else if (!cacheKey || !hasMatchingCache) {
+    listRefreshStatus.hidden = false;
+    listRefreshStatus.textContent = hasDisplayedResults ? "Updating saved items…" : "Loading saved items…";
+  }
+  try {
+    if (activeSearchQuery) {
+      const categoryParam = activeCategoryFilter;
+      const [categoryResult, searchSettled, tagsSettled] = await Promise.all([
+        requestClient.categories(),
+        requestClient.search(activeSearchQuery, { limit: requestLimit, category: categoryParam })
+          .then((value) => ({ value }), (error: unknown) => ({ error })),
+        requestClient.listTags(categoryParam).then((value) => ({ value }), () => ({ value: { tags: [] } }))
+      ]);
+      if (generation !== refreshGeneration) return;
+      availableCategories = categoryResult.categories;
+      if (!availableCategories.includes(activeCategoryFilter)) {
+        activeCategoryFilter = categoryResult.defaultCategory;
+        client = createKnowledgeApiClient(settings, activeCategoryFilter);
+        requestClient = client;
+        activePage = 1;
+        const url = new URL(globalThis.location.href);
+        url.searchParams.delete("category");
+        url.searchParams.delete("page");
+        globalThis.history.replaceState(null, "", url);
+        const [fallbackSearch, fallbackTags] = await Promise.all([
+          requestClient.search(activeSearchQuery, { limit: requestLimit, category: activeCategoryFilter }),
+          requestClient.listTags(activeCategoryFilter).catch(() => ({ tags: [] }))
+        ]);
+        if (generation !== refreshGeneration) return;
+        availableTags = fallbackTags.tags;
+        renderFilterBar();
+        pagination.hidden = true;
+        renderSearchResults(fallbackSearch);
+        return;
+      }
+      if ("error" in searchSettled) throw searchSettled.error;
+      availableTags = tagsSettled.value.tags;
+      renderFilterBar();
+      pagination.hidden = true;
+      renderSearchResults(searchSettled.value);
+      return;
+    }
+
+    let bootstrap: Awaited<ReturnType<typeof requestClient.readerListBootstrap>>;
+    try {
+      bootstrap = await requestClient.readerListBootstrap({
         sourceType: activeSourceFilter === "all" ? undefined : activeSourceFilter,
         tag: activeTagFilter || undefined,
         page: activePage,
         pageSize: itemsPageSize
       });
-    const [result, tagsResult] = await Promise.all([
-      listRequest,
-      requestClient.listTags(categoryParam).catch(() => ({ tags: [] }))
-    ]);
-    if (generation !== refreshGeneration) return;
-    availableTags = tagsResult.tags;
-    renderFilterBar();
-    if (activeSearchQuery) {
-      pagination.hidden = true;
-      renderSearchResults(result as KnowledgeSearchResponse);
-      return;
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("category_not_registered")) throw error;
+      const categoriesResult = await requestClient.categories();
+      availableCategories = categoriesResult.categories;
+      if (availableCategories.includes(activeCategoryFilter)) throw error;
+      activeCategoryFilter = categoriesResult.defaultCategory;
+      client = createKnowledgeApiClient(settings, activeCategoryFilter);
+      requestClient = client;
+      activePage = 1;
+      cacheKey = buildListCacheKey();
+      const url = new URL(globalThis.location.href);
+      url.searchParams.delete("category");
+      url.searchParams.delete("page");
+      globalThis.history.replaceState(null, "", url);
+      bootstrap = await requestClient.readerListBootstrap({
+        sourceType: activeSourceFilter === "all" ? undefined : activeSourceFilter,
+        tag: activeTagFilter || undefined,
+        page: activePage,
+        pageSize: itemsPageSize
+      });
     }
+    if (generation !== refreshGeneration) return;
+    availableCategories = bootstrap.categories;
+    availableTags = bootstrap.tags;
+    renderFilterBar();
     searchStatus.hidden = true;
-    const page = result as Awaited<ReturnType<typeof requestClient.listReaderEntries>>;
-    activePage = page.page;
-    syncPageQuery();
-    renderItems(page.entries.map((entry): ReaderListEntry => entry.kind === "standalone"
-      ? { ...entry.item, kind: "standalone" }
-      : { ...entry.collection, kind: "collection" }));
-    renderPagination(page.page, page.total, page.pageSize);
+    renderAndCacheListPage(bootstrap, cacheKey);
+    listRefreshStatus.hidden = true;
+    listRefreshStatus.textContent = "";
   } catch (error) {
     if (generation !== refreshGeneration) return;
-    itemList.replaceChildren(emptyNode(errorMessage(error)));
+    if (!hasDisplayedResults) itemList.replaceChildren(emptyNode(errorMessage(error)));
+    listRefreshStatus.hidden = false;
+    listRefreshStatus.textContent = hasDisplayedResults
+      ? "Could not refresh · keeping the current list"
+      : errorMessage(error);
   } finally {
     if (generation === refreshGeneration) {
       refreshButton.disabled = false;
     }
   }
+}
+
+function buildListCacheKey(): string {
+  const scope = getReaderCacheScope(settings, activeCategoryFilter);
+  return [
+    scope,
+    "list",
+    activeSourceFilter,
+    activeTagFilter || "all-tags",
+    activePage,
+    itemsPageSize
+  ].join("|");
+}
+
+function renderAndCacheListPage(
+  page: Awaited<ReturnType<typeof client.listReaderEntries>>,
+  cacheKey: string | undefined
+): void {
+  activePage = page.page;
+  syncPageQuery();
+  const entries = page.entries.map((entry): ReaderListEntry => entry.kind === "standalone"
+    ? { ...entry.item, kind: "standalone" }
+    : { ...entry.collection, kind: "collection" });
+  renderItems(entries);
+  renderPagination(page.page, page.total, page.pageSize);
+  if (cacheKey) {
+    void putCachedList(cacheKey, {
+      entries,
+      page: page.page,
+      pageSize: page.pageSize,
+      total: page.total,
+      tags: availableTags,
+      categories: availableCategories
+    } satisfies CachedListView);
+  }
+}
+
+function renderCachedListView(snapshot: CachedListView): void {
+  activePage = snapshot.page;
+  syncPageQuery();
+  renderItems(snapshot.entries);
+  renderPagination(snapshot.page, snapshot.total, snapshot.pageSize);
 }
 
 function applySearch(value: string): void {

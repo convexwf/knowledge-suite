@@ -1,17 +1,23 @@
 # Knowledge Store 单向同步
 
-本文描述 suite server 内建的云端到本地同步。它把远端的 `knowledge-store`
-内容拉到本地，不依赖单独的同步进程，也不要求浏览器或 reader 客户端参与。
+本文描述 Suite server 内建的可选远端到本地同步。它把另一个兼容 Suite API 的
+`knowledge-store` 内容拉到本地，不依赖单独的同步进程，也不要求浏览器或 reader
+客户端参与。只有同时配置源站 URL 和令牌时才会启用；默认关闭。
 
 ## 目标与边界
 
-- 方向：远端（例如 vps-main）→ 本地，单向拉取。
+- 方向：已配置的远端 Suite → 本地，单向拉取。
 - 调度：每天本地时间 `19:00` 运行一次；如果上一轮仍在运行，本轮跳过。
 - 错过不补：服务在 19:00 未运行或已经错过时，不会在启动后补跑，只安排下一次。
 - 删除不传播：远端删除 item 后，本地保留已有 item、文件和标注，不做删除记账。
-- 云端不启用：vps 上不配置 `KNOWLEDGE_SYNC_*`，只作为只读源站。
+- 配置边界：`KNOWLEDGE_SYNC_*` 只在接收端配置；远端提供只读同步接口，不运行接收端的定时任务。
 - 包接口保持相同响应结构；源站接口通过 `?category=<name>` 选择一个分类数据库。
 - 不新增数据库表，不改 `user_version`。增量判断复用现有 item 指纹。
+
+当前 `vps-main` 公网入口通过反向 SSH 隧道转发到本机 Suite，VPS 上不运行 Suite
+源站。该隧道只转发在线 API 请求，不执行数据同步。本机保持
+`KNOWLEDGE_SYNC_SOURCE_URL` 和 `KNOWLEDGE_SYNC_SOURCE_TOKEN` 为空；不要把公网域名
+配置为本机 Suite 的同步源，因为它会再次路由到同一个 Suite，而不是独立的远端数据源。
 
 ## 同步内容
 

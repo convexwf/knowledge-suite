@@ -1,18 +1,41 @@
 import { createKnowledgeApiClient, ReadingProgressConflictError } from "./api-client.js";
+import {
+  annotationHasNote,
+  annotationKind,
+  annotationKindIcon,
+  annotationKindLabel,
+  annotationNoteText,
+  annotationTextRef,
+  annotationTodoDone
+} from "./annotation-utils.js";
 import { applyCascadeSelection, normalizeHeadingSelections } from "./heading-cascade.js";
 import { stripSectionAnchors } from "./markdown-utils.js";
 import { renderDocument } from "./reader-renderer.js";
 import { buildSectionElementIndex, sectionIdAtReadingLine } from "./reader-progress.js";
+import { collectSectionIds, nearestOutlineTarget } from "./reader-outline-sync.js";
 import { getSettings, setActiveServerProfile } from "./settings.js";
 import { bindThemeModePreference } from "./theme.js";
 import { hasServerProfileChange, renderServerProfileOptions } from "./server-profiles.js";
 import { openKnowledgePage } from "./tabs.js";
+import {
+  CachedReadingProgress,
+  getCachedAsset,
+  getCachedProgress,
+  getCachedReaderItem,
+  getReaderCacheScope,
+  getReaderItemCacheKey,
+  getReaderProgressCacheKey,
+  putCachedAsset,
+  putCachedProgress,
+  putCachedReaderItem
+} from "./reader-cache.js";
 import {
   Annotation,
   DocumentOutlineEntry,
   DocumentOutlineResult,
   KnowledgeDocument,
   KnowledgeItem,
+  ReaderBootstrapResult,
   ReadingProgressSnapshot,
   RawDoc,
   SummaryAnnotation
@@ -24,7 +47,8 @@ const metaOutput = mustGet<HTMLElement>("reader-meta");
 const contentOutput = mustGet<HTMLElement>("reader-content");
 const toastOutput = mustGet<HTMLElement>("reader-toast");
 const outlineOutput = mustGet<HTMLElement>("outline-list");
-const copyButton = mustGet<HTMLButtonElement>("copy-markdown");
+const exportButton = mustGet<HTMLButtonElement>("export-markdown");
+const readerCacheStatus = mustGet<HTMLElement>("reader-cache-status");
 const reparseButton = mustGet<HTMLButtonElement>("reparse-item");
 const backButton = mustGet<HTMLButtonElement>("back-to-items");
 const bottomBackButton = mustGet<HTMLButtonElement>("back-to-items-bottom");
@@ -65,8 +89,25 @@ let currentMarkdown = "";
 let currentDocument: KnowledgeDocument | undefined;
 let currentItem: KnowledgeItem | undefined;
 let currentRawdoc: RawDoc | undefined;
+let currentReaderBootstrap: ReaderBootstrapResult | undefined;
 let currentAnnotations: Annotation[] = [];
+let activeAnnotationEditorClose: ((reason: "cancel" | "saved") => void) | null = null;
+const annotationDrafts = new Map<string, { text: string; color: string; status: "open" | "done" }>();
+const ANNOTATION_COLOR_PRESETS = ["#fff2a8", "#d7f0c2", "#cfe2ff", "#ffd7e6", "#e6d9ff", "#ffe2c2"];
 let currentDocId = "";
+let currentReaderCacheScope = "";
+let currentReaderCacheKey = "";
+let currentProgressCacheKey = "";
+let lastLocalReadingSectionId: string | null = null;
+let pendingReadingProgress: { itemId: string; sectionId: string | null } | undefined;
+let progressRetryTimer: number | undefined;
+let progressRetryDelayMs = 2000;
+let progressSyncInFlight = false;
+let progressRetryNoticeShown = false;
+let readerUserInteracted = false;
+let collectionIdsForCurrentItem: string[] = [];
+let readerLoadGeneration = 0;
+let readerStatusTimer: number | undefined;
 let collectionNavData: {
   previous: { itemId: string; title?: string; normalizedUrl?: string } | null;
   next: { itemId: string; title?: string; normalizedUrl?: string } | null;
@@ -80,6 +121,14 @@ let profileSwitchInProgress = false;
 let toastTimer: number | undefined;
 let updateCheckGeneration = 0;
 let sectionElementIndex = new Map<string, HTMLElement>();
+let contentSectionIds: string[] = [];
+let outlineTargets = new Set<string>();
+let outlineLinkByTarget = new Map<string, HTMLAnchorElement>();
+let outlineAncestorsByTarget = new Map<string, OutlineAncestor[]>();
+let activeOutlineTarget: string | null = null;
+let outlineSyncFrame: number | null = null;
+let outlineSyncSuppressedUntil = 0;
+let sectionFlashTimer: number | undefined;
 let readingProgressReady = false;
 let readingProgressTimer: number | undefined;
 let lastPersistedReadingSectionId: string | null = null;
@@ -112,7 +161,18 @@ topButton.addEventListener("click", () => {
 globalThis.addEventListener("scroll", () => {
   topButton.hidden = globalThis.scrollY < 360;
   scheduleReadingProgressSave();
+  scheduleOutlineSync();
 }, { passive: true });
+
+for (const eventName of ["wheel", "touchstart", "pointerdown", "keydown"] as const) {
+  globalThis.addEventListener(eventName, () => {
+    readerUserInteracted = true;
+  }, { passive: true });
+}
+
+globalThis.addEventListener("online", () => {
+  if (pendingReadingProgress) void syncPendingReadingProgress();
+});
 
 outlineCollapseToggle.addEventListener("click", () => {
   const collapsed = outlineCollapseToggle.dataset.collapsed === "true";
@@ -148,18 +208,7 @@ annotationPanelToggle.addEventListener("click", () => {
 prevInCollectionBtn.addEventListener("click", () => navigateInCollection("prev"));
 nextInCollectionBtn.addEventListener("click", () => navigateInCollection("next"));
 
-copyButton.addEventListener("click", async () => {
-  if (!currentMarkdown) {
-    return;
-  }
-  const text = buildExportMarkdown(currentMarkdown, currentAnnotations);
-  await navigator.clipboard.writeText(text);
-  const previous = copyButton.textContent;
-  copyButton.textContent = "Copied";
-  globalThis.setTimeout(() => {
-    copyButton.textContent = previous;
-  }, 1200);
-});
+exportButton.addEventListener("click", () => { void exportCurrentMarkdown(); });
 
 reparseButton.addEventListener("click", () => {
   if (itemId) {
@@ -188,6 +237,17 @@ contentOutput.addEventListener("mouseup", () => {
     }
     showAnnotationToolbar(selection, sectionEl);
   }, 10);
+});
+
+contentOutput.addEventListener("click", (event) => {
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  if (target.closest(".annotation-popup, .summary-inline-popup, .summary-indicator, #annotation-toolbar")) return;
+  const sectionElement = target.closest<HTMLElement>("[data-section-id]");
+  const sectionId = sectionElement?.dataset.sectionId;
+  if (!sectionId || outlineTargets.size === 0) return;
+  outlineSyncSuppressedUntil = 0;
+  setActiveOutlineTarget(nearestOutlineTarget(contentSectionIds, outlineTargets, sectionId));
 });
 
 document.addEventListener("click", (e) => {
@@ -239,56 +299,199 @@ async function reloadServerProfile(): Promise<void> {
 }
 
 async function loadReader(): Promise<void> {
+  const generation = ++readerLoadGeneration;
   readingProgressReady = false;
   showReaderPlaceholder("Loading document...");
   reparseButton.disabled = !itemId;
   aiSummarizeBtn.disabled = true;
+  exportButton.disabled = true;
   try {
-    if (itemId) {
-      const detail = await client.item(itemId);
-      currentItem = detail.item;
-      currentItemId = detail.item.itemId;
-      const readingProgress = detail.item.readingProgress ?? null;
-      lastPersistedReadingSectionId = readingProgress?.sectionId ?? null;
-      readingProgressRevision = readingProgress?.revision ?? 0;
-      currentRawdoc = detail.rawdoc;
-      currentDocument = detail.document;
-      reparseButton.disabled = detail.item.sourceType !== "epub" && detail.item.sourceType !== "markdown";
-      reparseButton.textContent = isGitHubRawdoc(currentRawdoc) ? "Refresh" : "Reparse";
-      setRefreshUpdateAvailable(false);
-      const loadedRawdoc = currentRawdoc;
-      if (loadedRawdoc && isGitHubRawdoc(loadedRawdoc)) {
-        void checkGitHubUpdateAvailability(currentItemId, loadedRawdoc);
-      }
-      if (!currentDocument && detail.item.activeDocId) {
-        currentDocument = await client.document(detail.item.activeDocId);
-      }
-      currentMarkdown = detail.item.activeDocId ? await client.documentMarkdown(detail.item.activeDocId) : "";
-    } else {
+    if (!itemId) {
       showReaderPlaceholder("Open the reader from a saved item.");
-      copyButton.disabled = true;
+      exportButton.disabled = true;
       return;
     }
 
-    if (!currentDocument) {
-      renderMetadata(currentItem, undefined, currentRawdoc);
-      showReaderPlaceholder("This item has no parsed document yet. Reparse it from this page or the item list.");
-      copyButton.disabled = true;
+    currentReaderCacheScope = getReaderCacheScope(settings, category);
+    currentReaderCacheKey = getReaderItemCacheKey(currentReaderCacheScope, itemId);
+    currentProgressCacheKey = getReaderProgressCacheKey(currentReaderCacheScope, itemId);
+    const [cachedItem, cachedProgress] = await Promise.all([
+      getCachedReaderItem(currentReaderCacheKey),
+      getCachedProgress(currentProgressCacheKey)
+    ]);
+    if (generation !== readerLoadGeneration) return;
+
+    if (cachedItem) {
+      currentMarkdown = cachedItem.markdown ?? "";
+      const displayProgress = preferredProgress(cachedItem.bootstrap, cachedProgress);
+      await applyReaderBootstrap(cachedItem.bootstrap, displayProgress, displayProgress?.sectionId ?? undefined);
+      if (generation !== readerLoadGeneration) return;
+      if (cachedProgress?.dirty) {
+        pendingReadingProgress = { itemId, sectionId: cachedProgress.progress?.sectionId ?? null };
+        void syncPendingReadingProgress();
+      }
+      showReaderCacheStatus("Showing saved copy · checking for updates…");
+      void revalidateReaderBootstrap(cachedItem, generation);
       return;
     }
 
-    renderMetadata(currentItem, currentDocument, currentRawdoc);
-    await renderReaderDocument(currentDocument, currentItem?.readingProgress?.sectionId ?? undefined);
-    await loadAndRenderOutline(currentDocId);
-    copyButton.disabled = !currentMarkdown;
-
-    aiSummarizeBtn.disabled = false;
-    await loadAndApplyAnnotations();
-    await loadCollectionContext();
+    showReaderCacheStatus("Connecting to library…");
+    const response = await client.readerBootstrap(itemId);
+    if (generation !== readerLoadGeneration) return;
+    if (!response.data) throw new Error("Reader bootstrap returned no document data.");
+    currentMarkdown = "";
+    const progress = await getCachedProgress(currentProgressCacheKey);
+    const displayProgress = preferredProgress(response.data, progress);
+    await putCachedReaderItem({
+      key: currentReaderCacheKey,
+      bootstrap: response.data,
+      etag: response.etag,
+      cachedAt: Date.now(),
+      lastAccessedAt: Date.now()
+    });
+    if (!progress?.dirty) await cacheCleanProgress(response.data.item.readingProgress ?? null);
+    await applyReaderBootstrap(response.data, displayProgress, displayProgress?.sectionId ?? undefined);
+    if (generation !== readerLoadGeneration) return;
+    showReaderCacheStatus("");
+    if (progress?.dirty) {
+      pendingReadingProgress = { itemId, sectionId: progress.progress?.sectionId ?? null };
+      void syncPendingReadingProgress();
+    }
   } catch (error) {
+    if (generation !== readerLoadGeneration) return;
     readingProgressReady = false;
     showReaderPlaceholder(error instanceof Error ? error.message : String(error));
-    copyButton.disabled = true;
+    showReaderCacheStatus("Could not load this item.");
+    exportButton.disabled = true;
+  }
+}
+
+function preferredProgress(
+  bootstrap: ReaderBootstrapResult,
+  cached: CachedReadingProgress | undefined
+): ReadingProgressSnapshot | null {
+  const remote = bootstrap.item.readingProgress ?? null;
+  if (!cached) return remote;
+  if (cached.dirty) return cached.progress;
+  if (!cached.progress) return remote;
+  return cached.progress.revision > (remote?.revision ?? 0) ? cached.progress : remote;
+}
+
+async function cacheCleanProgress(progress: ReadingProgressSnapshot | null): Promise<void> {
+  if (!currentProgressCacheKey) return;
+  await putCachedProgress({
+    key: currentProgressCacheKey,
+    progress,
+    dirty: false,
+    savedAt: Date.now(),
+    lastAccessedAt: Date.now()
+  });
+}
+
+async function revalidateReaderBootstrap(
+  cachedItem: NonNullable<Awaited<ReturnType<typeof getCachedReaderItem>>>,
+  generation: number
+): Promise<void> {
+  try {
+    const response = await client.readerBootstrap(currentItemId, cachedItem.etag);
+    if (generation !== readerLoadGeneration) return;
+    if (response.notModified) {
+      await putCachedReaderItem({
+        ...cachedItem,
+        cachedAt: Date.now(),
+        lastAccessedAt: Date.now(),
+        etag: response.etag ?? cachedItem.etag
+      });
+      showReaderCacheStatus("");
+      return;
+    }
+    if (!response.data) return;
+    const localProgress = await getCachedProgress(currentProgressCacheKey);
+    const progress = preferredProgress(response.data, localProgress);
+    const nextDocId = response.data.documentId ?? response.data.document?.doc_id ?? "";
+    const markdown = nextDocId === (cachedItem.bootstrap.documentId ?? cachedItem.bootstrap.document?.doc_id)
+      ? cachedItem.markdown
+      : undefined;
+    const previousDocId = currentDocId;
+    const previousScrollTop = readerUserInteracted ? globalThis.scrollY : undefined;
+    await putCachedReaderItem({
+      key: currentReaderCacheKey,
+      bootstrap: response.data,
+      etag: response.etag,
+      markdown,
+      cachedAt: Date.now(),
+      lastAccessedAt: Date.now()
+    });
+    if (!localProgress?.dirty) await cacheCleanProgress(response.data.item.readingProgress ?? null);
+    const restoreSection = readerUserInteracted
+      ? currentVisibleSectionId() ?? lastLocalReadingSectionId ?? undefined
+      : progress?.sectionId ?? undefined;
+    currentMarkdown = markdown ?? "";
+    await applyReaderBootstrap(response.data, progress, restoreSection);
+    if (previousScrollTop !== undefined && previousDocId === nextDocId) {
+      globalThis.scrollTo({ top: previousScrollTop, behavior: "instant" });
+    }
+    if (generation === readerLoadGeneration) showReaderCacheStatus("");
+  } catch (error) {
+    if (generation !== readerLoadGeneration) return;
+    console.warn("[Reader] background refresh failed", error);
+    showReaderCacheStatus("Offline · showing saved copy");
+  }
+}
+
+async function applyReaderBootstrap(
+  bootstrap: ReaderBootstrapResult,
+  displayProgress: ReadingProgressSnapshot | null,
+  restoreSectionId?: string
+): Promise<void> {
+  currentReaderBootstrap = bootstrap;
+  currentItem = bootstrap.item;
+  currentItemId = bootstrap.item.itemId;
+  currentRawdoc = bootstrap.rawdoc;
+  currentDocument = bootstrap.document;
+  currentDocId = bootstrap.documentId ?? bootstrap.document?.doc_id ?? "";
+  collectionIdsForCurrentItem = bootstrap.collectionIds ?? [];
+  currentItem.readingProgress = displayProgress;
+  lastPersistedReadingSectionId = bootstrap.item.readingProgress?.sectionId ?? null;
+  readingProgressRevision = bootstrap.item.readingProgress?.revision ?? 0;
+  lastLocalReadingSectionId = displayProgress?.sectionId ?? null;
+  reparseButton.disabled = currentItem.sourceType !== "epub" && currentItem.sourceType !== "markdown";
+  reparseButton.textContent = isGitHubRawdoc(currentRawdoc) ? "Refresh" : "Reparse";
+  setRefreshUpdateAvailable(false);
+  if (currentRawdoc && isGitHubRawdoc(currentRawdoc)) {
+    void checkGitHubUpdateAvailability(currentItemId, currentRawdoc);
+  }
+
+  if (!currentDocument) {
+    renderMetadata(currentItem, undefined, currentRawdoc);
+    showReaderPlaceholder("This item has no parsed document yet. Reparse it from this page or the item list.");
+    exportButton.disabled = true;
+    aiSummarizeBtn.disabled = true;
+    if (bootstrap.outline) renderOutline(bootstrap.outline);
+    currentAnnotations = [];
+    return;
+  }
+
+  renderMetadata(currentItem, currentDocument, currentRawdoc);
+  await renderReaderDocument(currentDocument, restoreSectionId);
+  if (bootstrap.outline) renderOutline(bootstrap.outline);
+  else outlineOutput.replaceChildren(documentCreate("span", "No outline available"));
+  applyAnnotations(bootstrap.annotations ?? []);
+  exportButton.disabled = false;
+  aiSummarizeBtn.disabled = false;
+  void loadCollectionContext(collectionIdsForCurrentItem);
+}
+
+function showReaderCacheStatus(message: string): void {
+  if (readerStatusTimer !== undefined) globalThis.clearTimeout(readerStatusTimer);
+  readerCacheStatus.textContent = message;
+  readerCacheStatus.hidden = !message;
+  if (message === "") return;
+  if (message.startsWith("Showing saved copy") || message === "Offline · showing saved copy") {
+    readerStatusTimer = globalThis.setTimeout(() => {
+      readerCacheStatus.hidden = true;
+      readerStatusTimer = undefined;
+    }, message.startsWith("Showing saved copy") ? 5000 : 8000);
   }
 }
 
@@ -298,15 +501,25 @@ async function renderReaderDocument(documentModel: KnowledgeDocument, restoreSec
     globalThis.clearTimeout(readingProgressTimer);
     readingProgressTimer = undefined;
   }
+  for (const url of objectUrls) URL.revokeObjectURL(url);
+  objectUrls.clear();
 
   await renderDocument(documentModel, contentOutput, {
-    resolveAsset: (assetId) => client.assetBlobUrl(assetId),
+    resolveAsset: async (assetId) => {
+      const cacheKey = `${currentReaderCacheScope}|asset|${assetId}`;
+      const cached = await getCachedAsset(cacheKey);
+      if (cached) return URL.createObjectURL(cached);
+      const blob = await loadAssetWithRetry(assetId);
+      void putCachedAsset(cacheKey, blob);
+      return URL.createObjectURL(blob);
+    },
     resolveAssetUrl: (sourceUrl) => client.githubAssetBlobUrl(sourceUrl),
     registerObjectUrl: (url) => objectUrls.add(url),
     onDiagnostic: (diagnostic) => console.warn("[Reader] section diagnostic", diagnostic)
   });
   currentDocId = documentModel.doc_id;
   sectionElementIndex = buildSectionElementIndex(contentOutput);
+  contentSectionIds = collectSectionIds(contentOutput);
 
   if (!restoreSectionId) {
     readingProgressReady = true;
@@ -329,48 +542,132 @@ async function renderReaderDocument(documentModel: KnowledgeDocument, restoreSec
   readingProgressReady = true;
 }
 
+async function loadAssetWithRetry(assetId: string): Promise<Blob> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await client.assetBlob(assetId);
+    } catch (error) {
+      lastError = error;
+      if (attempt < 2) await new Promise((resolve) => globalThis.setTimeout(resolve, 700 * (attempt + 1)));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Could not load image asset.");
+}
+
 function scheduleReadingProgressSave(): void {
-  if (!readingProgressReady || !currentItemId) return;
+  if (!readingProgressReady || !currentItemId || !readerUserInteracted) return;
   if (readingProgressTimer !== undefined) globalThis.clearTimeout(readingProgressTimer);
   readingProgressTimer = globalThis.setTimeout(() => {
     readingProgressTimer = undefined;
     const sectionId = currentVisibleSectionId();
-    if (!sectionId || sectionId === lastPersistedReadingSectionId) return;
+    if (sectionId === lastLocalReadingSectionId) return;
     void persistReadingProgress(sectionId);
   }, 500);
 }
 
 function persistReadingProgress(sectionId: string | null): Promise<void> {
   const itemId = currentItemId;
+  if (!itemId || itemId !== currentItemId || sectionId === lastLocalReadingSectionId) return Promise.resolve();
+  lastLocalReadingSectionId = sectionId;
+  pendingReadingProgress = { itemId, sectionId };
+  const progress: ReadingProgressSnapshot = {
+    schemaVersion: 1,
+    sectionId,
+    updatedAt: new Date().toISOString(),
+    revision: readingProgressRevision
+  };
+  if (currentItem?.itemId === itemId) currentItem.readingProgress = progress;
+  const localRecord: CachedReadingProgress = {
+    key: currentProgressCacheKey,
+    progress,
+    dirty: true,
+    savedAt: Date.now(),
+    lastAccessedAt: Date.now()
+  };
   readingProgressWriteQueue = readingProgressWriteQueue.then(async () => {
-    if (!itemId || itemId !== currentItemId || sectionId === lastPersistedReadingSectionId) return;
+    await putCachedProgress(localRecord);
+    if (pendingReadingProgress?.itemId === itemId && pendingReadingProgress.sectionId === sectionId) {
+      await syncPendingReadingProgress();
+    }
+  });
+  return readingProgressWriteQueue;
+}
+
+async function syncPendingReadingProgress(): Promise<void> {
+  if (progressSyncInFlight || !pendingReadingProgress || !currentProgressCacheKey) return;
+  if (!navigator.onLine) {
+    if (!progressRetryNoticeShown) {
+      showReaderCacheStatus("Reading position saved on this device · sync pending");
+      progressRetryNoticeShown = true;
+    }
+    scheduleProgressRetry();
+    return;
+  }
+  progressSyncInFlight = true;
+  try {
     let expectedRevision = readingProgressRevision;
     for (let attempt = 0; attempt < 3; attempt += 1) {
+      const pending: { itemId: string; sectionId: string | null } | undefined = pendingReadingProgress;
+      if (!pending || pending.itemId !== currentItemId) return;
       try {
-        const result = await client.updateReadingProgress(itemId, sectionId, expectedRevision);
-        applyReadingProgressSnapshot(itemId, result.progress);
-        return;
-      } catch (error) {
-        if (!(error instanceof ReadingProgressConflictError)) {
-          console.warn("[Reader] could not save reading progress", error);
-          showToast("Could not save reading progress.", "warning");
+        const result = await client.updateReadingProgress(pending.itemId, pending.sectionId, expectedRevision);
+        readingProgressRevision = result.progress.revision;
+        lastPersistedReadingSectionId = result.progress.sectionId;
+        const activeItem = currentItem;
+        if (activeItem?.itemId === pending.itemId) activeItem.readingProgress = result.progress;
+        const queuedProgress = pendingReadingProgress;
+        if (queuedProgress?.itemId === pending.itemId && queuedProgress.sectionId === pending.sectionId) {
+          lastLocalReadingSectionId = pending.sectionId;
+          pendingReadingProgress = undefined;
+          progressRetryDelayMs = 2000;
+          progressRetryNoticeShown = false;
+          if (progressRetryTimer !== undefined) {
+            globalThis.clearTimeout(progressRetryTimer);
+            progressRetryTimer = undefined;
+          }
+          await cacheCleanProgress(result.progress);
+          showReaderCacheStatus("");
           return;
         }
+        expectedRevision = result.progress.revision;
+      } catch (error) {
+        if (!(error instanceof ReadingProgressConflictError)) throw error;
 
         const remote = error.currentProgress;
+        const latestQueuedProgress = pendingReadingProgress;
+        if (latestQueuedProgress?.itemId === pending.itemId && latestQueuedProgress.sectionId !== pending.sectionId) {
+          expectedRevision = remote?.revision ?? 0;
+          continue;
+        }
         const remoteSectionId = remote?.sectionId ?? null;
-        if (remoteSectionId === sectionId) {
-          applyReadingProgressSnapshot(itemId, remote);
+        if (remoteSectionId === pending.sectionId) {
+          applyReadingProgressSnapshot(pending.itemId, remote);
+          pendingReadingProgress = undefined;
+          progressRetryNoticeShown = false;
+          if (progressRetryTimer !== undefined) {
+            globalThis.clearTimeout(progressRetryTimer);
+            progressRetryTimer = undefined;
+          }
+          await cacheCleanProgress(remote);
           return;
         }
 
-        const localDescription = sectionId ?? "the start of this document";
+        const localDescription = pending.sectionId ?? "the start of this document";
         const remoteDescription = remoteSectionId ?? "the start of this document";
         const keepLocal = globalThis.confirm(
           `Reading progress changed on another device.\n\nThis device: ${localDescription}\nServer: ${remoteDescription}\n\nKeep this device's position?`
         );
         if (!keepLocal) {
-          applyReadingProgressSnapshot(itemId, remote);
+          applyReadingProgressSnapshot(pending.itemId, remote);
+          pendingReadingProgress = undefined;
+          lastLocalReadingSectionId = remoteSectionId;
+          progressRetryNoticeShown = false;
+          if (progressRetryTimer !== undefined) {
+            globalThis.clearTimeout(progressRetryTimer);
+            progressRetryTimer = undefined;
+          }
+          await cacheCleanProgress(remote);
           if (remoteSectionId) {
             const target = sectionElementIndex.get(remoteSectionId);
             if (target) {
@@ -388,9 +685,27 @@ function persistReadingProgress(sectionId: string | null): Promise<void> {
         expectedRevision = remote?.revision ?? 0;
       }
     }
-    showToast("Reading progress changed repeatedly. Scroll again to retry.", "warning");
-  });
-  return readingProgressWriteQueue;
+    scheduleProgressRetry();
+  } catch (error) {
+    console.warn("[Reader] could not sync reading progress", error);
+    if (!progressRetryNoticeShown) {
+      showReaderCacheStatus("Reading position saved on this device · sync pending");
+      progressRetryNoticeShown = true;
+    }
+    scheduleProgressRetry();
+  } finally {
+    progressSyncInFlight = false;
+  }
+}
+
+function scheduleProgressRetry(): void {
+  if (progressRetryTimer !== undefined || !pendingReadingProgress) return;
+  const delay = progressRetryDelayMs;
+  progressRetryDelayMs = Math.min(progressRetryDelayMs * 2, 60_000);
+  progressRetryTimer = globalThis.setTimeout(() => {
+    progressRetryTimer = undefined;
+    void syncPendingReadingProgress();
+  }, delay);
 }
 
 function applyReadingProgressSnapshot(itemId: string, progress: ReadingProgressSnapshot | null): void {
@@ -417,7 +732,7 @@ async function reparseCurrentItem(value: string): Promise<void> {
     readingProgressRevision = readingProgress?.revision ?? 0;
     await renderReaderDocument(currentDocument, sectionToRestore ?? undefined);
     await loadAndRenderOutline(currentDocId);
-    copyButton.disabled = false;
+    exportButton.disabled = false;
 
     aiSummarizeBtn.disabled = false;
     await loadAndApplyAnnotations();
@@ -428,7 +743,7 @@ async function reparseCurrentItem(value: string): Promise<void> {
       showAnnotationOrphanWarning(warnings);
     }
     showToast("Item reparsed.", "success");
-    await loadCollectionContext();
+    await loadCollectionContext(collectionIdsForCurrentItem);
   } catch (error) {
     showToast(error instanceof Error ? error.message : String(error), "danger");
   } finally {
@@ -468,11 +783,11 @@ async function refreshCurrentItem(value: string): Promise<void> {
     readingProgressRevision = readingProgress?.revision ?? 0;
     await renderReaderDocument(currentDocument, sectionToRestore ?? undefined);
     await loadAndRenderOutline(currentDocId);
-    copyButton.disabled = !currentMarkdown;
+    exportButton.disabled = !currentDocument;
     aiSummarizeBtn.disabled = false;
     await loadAndApplyAnnotations();
     showToast(`GitHub Markdown refreshed${result.commitSha ? ` to ${result.commitSha.slice(0, 8)}` : ""}.`, "success");
-    await loadCollectionContext();
+    await loadCollectionContext(collectionIdsForCurrentItem);
   } catch (error) {
     showToast(error instanceof Error ? error.message : String(error), "danger");
   } finally {
@@ -584,6 +899,11 @@ interface OutlineNode {
   children: OutlineNode[];
 }
 
+interface OutlineAncestor {
+  toggle: HTMLButtonElement;
+  list: HTMLElement;
+}
+
 function buildOutlineTree(entries: DocumentOutlineEntry[]): OutlineNode[] {
   const root: OutlineNode[] = [];
   const stack: OutlineNode[] = [];
@@ -599,7 +919,12 @@ function buildOutlineTree(entries: DocumentOutlineEntry[]): OutlineNode[] {
   return root;
 }
 
-function renderOutlineTree(nodes: OutlineNode[], parentElement: HTMLElement, depth: number = 0): void {
+function renderOutlineTree(
+  nodes: OutlineNode[],
+  parentElement: HTMLElement,
+  depth: number = 0,
+  ancestors: OutlineAncestor[] = []
+): void {
   const list = document.createElement("ul");
   list.className = "outline-tree";
 
@@ -613,8 +938,16 @@ function renderOutlineTree(nodes: OutlineNode[], parentElement: HTMLElement, dep
       link.href = "#";
       link.textContent = node.entry.title;
       link.className = `outline-link depth-${Math.min(depth, 2)}`;
+      link.dataset.outlineTarget = target;
+      if (target !== "top") {
+        outlineTargets.add(target);
+        outlineLinkByTarget.set(target, link);
+        outlineAncestorsByTarget.set(target, [...ancestors]);
+      }
       link.addEventListener("click", (event) => {
         event.preventDefault();
+        outlineSyncSuppressedUntil = performance.now() + 800;
+        setActiveOutlineTarget(target === "top" ? null : target);
         scrollToOutlineTarget(target);
       });
       li.append(link);
@@ -630,7 +963,6 @@ function renderOutlineTree(nodes: OutlineNode[], parentElement: HTMLElement, dep
     if (node.children.length > 0) {
       const childList = document.createElement("ul");
       childList.className = "outline-tree";
-      renderOutlineTree(node.children, childList, depth + 1);
 
       const toggle = document.createElement("button");
       toggle.className = "outline-toggle";
@@ -645,6 +977,7 @@ function renderOutlineTree(nodes: OutlineNode[], parentElement: HTMLElement, dep
         childList.hidden = expanded;
       });
 
+      renderOutlineTree(node.children, childList, depth + 1, [...ancestors, { toggle, list: childList }]);
       li.prepend(toggle);
       li.append(childList);
     }
@@ -657,8 +990,7 @@ function renderOutlineTree(nodes: OutlineNode[], parentElement: HTMLElement, dep
 
 function hasOutlineTarget(target: string): boolean {
   if (target === "top") return true;
-  return Array.from(contentOutput.querySelectorAll<HTMLElement>("[data-section-id]"))
-    .some((element) => element.dataset.sectionId === target);
+  return sectionElementIndex.has(target);
 }
 
 function scrollToOutlineTarget(target: string): void {
@@ -666,13 +998,84 @@ function scrollToOutlineTarget(target: string): void {
     globalThis.scrollTo({ top: 0, behavior: "smooth" });
     return;
   }
-  const element = Array.from(contentOutput.querySelectorAll<HTMLElement>("[data-section-id]"))
-    .find((candidate) => candidate.dataset.sectionId === target);
-  element?.scrollIntoView({ behavior: "smooth", block: "start" });
+  const element = sectionElementIndex.get(target) ??
+    Array.from(contentOutput.querySelectorAll<HTMLElement>("[data-section-id]"))
+      .find((candidate) => candidate.dataset.sectionId === target);
+  if (!element) return;
+  const targetTop = element.getBoundingClientRect().top + globalThis.scrollY - 140;
+  globalThis.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
+  flashSection(element);
+}
+
+function flashSection(element: HTMLElement): void {
+  for (const stale of Array.from(contentOutput.querySelectorAll(".outline-target-flash"))) {
+    stale.classList.remove("outline-target-flash");
+  }
+  if (sectionFlashTimer !== undefined) globalThis.clearTimeout(sectionFlashTimer);
+  // Force a reflow so clicking the same entry again restarts the animation.
+  void element.offsetWidth;
+  element.classList.add("outline-target-flash");
+  sectionFlashTimer = globalThis.setTimeout(() => {
+    element.classList.remove("outline-target-flash");
+    sectionFlashTimer = undefined;
+  }, 1800);
+}
+
+function scheduleOutlineSync(): void {
+  if (outlineSyncFrame !== null) return;
+  outlineSyncFrame = globalThis.requestAnimationFrame(() => {
+    outlineSyncFrame = null;
+    syncOutlineToReadingPosition();
+  });
+}
+
+function syncOutlineToReadingPosition(): void {
+  if (outlineTargets.size === 0) return;
+  if (performance.now() < outlineSyncSuppressedUntil) return;
+  const sectionId = currentVisibleSectionId();
+  setActiveOutlineTarget(nearestOutlineTarget(contentSectionIds, outlineTargets, sectionId));
+}
+
+function setActiveOutlineTarget(target: string | null): void {
+  if (target === activeOutlineTarget) return;
+  activeOutlineTarget = target;
+  for (const [sectionId, link] of outlineLinkByTarget) {
+    const active = sectionId === target;
+    link.classList.toggle("outline-link-active", active);
+    if (active) link.setAttribute("aria-current", "true");
+    else link.removeAttribute("aria-current");
+  }
+  if (target) {
+    const link = outlineLinkByTarget.get(target);
+    if (link) revealOutlineLink(target, link);
+  }
+}
+
+function revealOutlineLink(target: string, link: HTMLAnchorElement): void {
+  for (const ancestor of outlineAncestorsByTarget.get(target) ?? []) {
+    if (!ancestor.list.hidden) continue;
+    ancestor.list.hidden = false;
+    ancestor.toggle.dataset.expanded = "true";
+    ancestor.toggle.textContent = "▾";
+  }
+
+  const panel = outlineOutput.closest(".outline-panel") as HTMLElement | null;
+  if (!panel) return;
+  const panelRect = panel.getBoundingClientRect();
+  const linkRect = link.getBoundingClientRect();
+  if (linkRect.top < panelRect.top + 8) {
+    panel.scrollTop += linkRect.top - panelRect.top - 8;
+  } else if (linkRect.bottom > panelRect.bottom - 8) {
+    panel.scrollTop += linkRect.bottom - panelRect.bottom + 8;
+  }
 }
 
 function renderOutline(outline: DocumentOutlineResult): void {
   outlineOutput.replaceChildren();
+  outlineTargets = new Set();
+  outlineLinkByTarget = new Map();
+  outlineAncestorsByTarget = new Map();
+  activeOutlineTarget = null;
   if (outline.entries.length === 0) {
     outlineOutput.append(documentCreate("span", "No headings"));
     return;
@@ -682,6 +1085,7 @@ function renderOutline(outline: DocumentOutlineResult): void {
   renderOutlineTree(tree, outlineOutput);
   outlineCollapseToggle.dataset.collapsed = "false";
   outlineCollapseToggle.textContent = "Collapse all";
+  syncOutlineToReadingPosition();
 }
 
 async function loadAndRenderOutline(docId: string): Promise<void> {
@@ -703,23 +1107,54 @@ function showReaderPlaceholder(message: string): void {
 function showToast(
   message: string,
   tone: "neutral" | "success" | "warning" | "danger" = "neutral",
-  timeoutMs: number | null = tone === "danger" ? 6000 : 3500
+  timeoutMs?: number | null,
+  action?: { label: string; onClick: () => void }
 ): void {
   window.clearTimeout(toastTimer);
-  toastOutput.textContent = message;
+  toastOutput.replaceChildren();
+  const messageNodeEl = document.createElement("span");
+  messageNodeEl.className = "reader-toast-message";
+  messageNodeEl.textContent = message;
+  toastOutput.append(messageNodeEl);
+  if (action) {
+    const actionButton = document.createElement("button");
+    actionButton.type = "button";
+    actionButton.className = "reader-toast-action";
+    actionButton.textContent = action.label;
+    actionButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+      hideToast();
+      action.onClick();
+    });
+    toastOutput.append(actionButton);
+  }
   toastOutput.dataset.tone = tone;
+  if (action) {
+    toastOutput.dataset.action = "true";
+  } else {
+    delete toastOutput.dataset.action;
+  }
   toastOutput.setAttribute("role", tone === "danger" ? "alert" : "status");
   toastOutput.setAttribute("aria-live", tone === "danger" ? "assertive" : "polite");
   toastOutput.hidden = false;
 
-  if (timeoutMs === null) {
+  const resolvedTimeout = timeoutMs === undefined
+    ? (action || tone === "danger" ? 6000 : 3500)
+    : timeoutMs;
+  if (resolvedTimeout === null) {
     toastTimer = undefined;
     return;
   }
   toastTimer = window.setTimeout(() => {
     toastOutput.hidden = true;
     toastTimer = undefined;
-  }, timeoutMs);
+  }, resolvedTimeout);
+}
+
+function hideToast(): void {
+  window.clearTimeout(toastTimer);
+  toastTimer = undefined;
+  toastOutput.hidden = true;
 }
 
 function messageNode(message: string): HTMLElement {
@@ -752,15 +1187,19 @@ async function loadAndApplyAnnotations(): Promise<void> {
   if (!currentDocId) return;
   try {
     const result = await client.itemAnnotations(currentItemId);
-    currentAnnotations = result.annotations.filter((a) => !a.orphaned);
-    readerAnnotationCountOutput.textContent = String(currentAnnotations.length);
-    applyHighlightOverlays(contentOutput, currentAnnotations);
-    applySummaryIndicators();
-    renderAnnotationSidebar();
+    applyAnnotations(result.annotations);
   } catch {
     currentAnnotations = [];
     readerAnnotationCountOutput.textContent = "0";
   }
+}
+
+function applyAnnotations(annotations: Annotation[]): void {
+  currentAnnotations = annotations.filter((annotation) => !annotation.orphaned);
+  readerAnnotationCountOutput.textContent = String(currentAnnotations.length);
+  applyHighlightOverlays(contentOutput, currentAnnotations);
+  applySummaryIndicators();
+  renderAnnotationSidebar();
 }
 
 function openAIDialog(): void {
@@ -1013,17 +1452,12 @@ function updateHeadingStatus(state: import("./types.js").TaskState): void {
 function applyHighlightOverlays(container: HTMLElement, annotations: Annotation[]): void {
   clearHighlightOverlays(container);
   for (const anno of annotations) {
-    if (anno.type !== "highlight" && anno.type !== "note") continue;
-    const textRef = anno.type === "highlight" ? anno.text_ref : (anno as Annotation & { text_ref?: string }).text_ref;
+    if (anno.type !== "highlight" && anno.type !== "note" && anno.type !== "todo") continue;
+    const textRef = annotationTextRef(anno);
     if (!textRef) continue;
     const elements = Array.from(container.querySelectorAll(`[data-section-id="${anno.section_id}"]`));
     for (const element of elements) {
-      const applied = wrapTextInSection(
-        element as HTMLElement, textRef, anno.annotation_id,
-        anno.type === "highlight"
-          ? (anno as Annotation & { color?: string }).color ?? anno.created_by?.color ?? null
-          : null
-      );
+      const applied = wrapTextInSection(element as HTMLElement, textRef, anno);
       if (applied) break;
     }
   }
@@ -1041,10 +1475,9 @@ function clearHighlightOverlays(container: HTMLElement): void {
 function wrapTextInSection(
   element: HTMLElement,
   searchText: string,
-  annotationId: string,
-  color: string | null
+  annotation: Annotation
 ): boolean {
-  if (wrapTextInElement(element, searchText, annotationId, color)) {
+  if (wrapTextInElement(element, searchText, annotation)) {
     return true;
   }
 
@@ -1076,15 +1509,14 @@ function wrapTextInSection(
   }
 
   return matches.every((match) =>
-    wrapTextInElement(match.element, match.text, annotationId, color, match.offset)
+    wrapTextInElement(match.element, match.text, annotation, match.offset)
   );
 }
 
 function wrapTextInElement(
   element: HTMLElement,
   searchText: string,
-  annotationId: string,
-  color: string | null,
+  annotation: Annotation,
   searchStartOffset = 0
 ): boolean {
   const fullText = element.textContent ?? "";
@@ -1125,11 +1557,21 @@ function wrapTextInElement(
 
   const mark = document.createElement("mark");
   mark.className = "annotation-highlight";
-  mark.dataset.annotationId = annotationId;
+  mark.classList.add(`annotation-kind-${annotation.type}`);
+  if (annotationHasNote(annotation)) mark.classList.add("has-note");
+  if (annotation.type === "todo") {
+    mark.classList.add("annotation-todo");
+    if (annotation.status === "done") mark.classList.add("is-done");
+    mark.title = annotation.status === "done" ? "Todo (done)" : "Todo (open)";
+  }
+  mark.dataset.annotationId = annotation.annotation_id;
+  const color = annotation.type === "highlight" || annotation.type === "note"
+    ? annotation.color ?? annotation.created_by?.color ?? null
+    : null;
   if (color) mark.style.setProperty("--annotation-highlight-color", color);
   mark.addEventListener("click", (e) => {
     e.stopPropagation();
-    showAnnotationPopup(annotationId, mark);
+    openAnnotationEditorForAnnotation(annotation.annotation_id, mark);
   });
 
   try {
@@ -1142,74 +1584,364 @@ function wrapTextInElement(
   return true;
 }
 
-function showAnnotationPopup(annotationId: string, anchor: HTMLElement): void {
-  const previous = document.querySelector(".annotation-popup");
-  if (previous) {
-    const prevId = (previous as HTMLElement).dataset.annotationId;
-    previous.remove();
-    if (prevId === annotationId) return;
+interface AnnotationEditorOptions {
+  mode: "create" | "edit";
+  kind: "highlight" | "note" | "todo";
+  annotation?: Annotation;
+  quote: string;
+  sectionId: string;
+  anchorRange?: Range;
+  anchorElement?: HTMLElement;
+  anchorRect?: DOMRect;
+}
+
+function openAnnotationEditorForAnnotation(annotationId: string, anchor: HTMLElement): void {
+  const annotation = currentAnnotations.find((item) => item.annotation_id === annotationId);
+  if (!annotation) return;
+  if (annotation.type !== "highlight" && annotation.type !== "note" && annotation.type !== "todo") return;
+  const openEditor = document.querySelector(".annotation-editor") as HTMLElement | null;
+  if (openEditor?.dataset.annotationId === annotationId) {
+    activeAnnotationEditorClose?.("cancel");
+    return;
   }
-  const anno = currentAnnotations.find((a) => a.annotation_id === annotationId);
-  if (!anno) return;
+  const kind: "highlight" | "note" | "todo" = annotation.type === "todo"
+    ? "todo"
+    : annotation.type === "note" || annotationHasNote(annotation)
+      ? "note"
+      : "highlight";
+  openAnnotationEditor({
+    mode: "edit",
+    kind,
+    annotation,
+    quote: annotationTextRef(annotation) ?? "",
+    sectionId: annotation.section_id,
+    anchorElement: anchor
+  });
+}
 
-  const popup = document.createElement("div");
-  popup.className = "annotation-popup";
-  popup.dataset.annotationId = annotationId;
-  const noteText = anno.type === "highlight" ? anno.note : anno.type === "note" || anno.type === "summary" ? anno.note : "";
-  const colorLabel = safeAnnotationColor(annotationColor(anno));
-  const authorName = anno.created_by?.name ?? "convexwf";
-  const typeLabel = capitalizeLabel(anno.type);
-  const textRef = anno.type === "highlight" ? anno.text_ref : (anno as Annotation & { text_ref?: string }).text_ref;
-  const updatedAt = formatShortTimestamp(anno.updated_at);
-  const mainBody = noteText || (textRef && anno.type !== "highlight" ? textRef : "");
+function openAnnotationEditorForSelection(
+  kind: "note" | "todo",
+  quote: string,
+  sectionId: string,
+  range: Range
+): void {
+  openAnnotationEditor({
+    mode: "create",
+    kind,
+    quote,
+    sectionId,
+    anchorRange: range.cloneRange(),
+    anchorRect: range.getBoundingClientRect()
+  });
+}
 
-  popup.innerHTML = `
-    <div class="annotation-popup-header">
-      <div class="annotation-popup-title-stack">
-        <span class="annotation-popup-type"${colorLabel ? ` style="--anno-accent:${colorLabel}"` : ""}>
-          ${colorLabel ? `<span class="annotation-popup-swatch" style="background:${colorLabel}"></span>` : ""}
-          ${escapeHtml(typeLabel)}
-        </span>
-        <span class="annotation-popup-section">${escapeHtml(authorName)} · ${escapeHtml(updatedAt)}</span>
-      </div>
-      <button class="annotation-popup-close" aria-label="Close annotation">&times;</button>
+function openAnnotationEditor(options: AnnotationEditorOptions): void {
+  activeAnnotationEditorClose?.("cancel");
+  const isEdit = options.mode === "edit" && !!options.annotation;
+  const annotation = options.annotation;
+  const draftKey = isEdit
+    ? `edit:${annotation!.annotation_id}`
+    : `create:${options.kind}:${options.sectionId}:${options.quote.slice(0, 80)}`;
+  const draft = annotationDrafts.get(draftKey);
+  const initialText = draft?.text ?? (annotation ? annotationNoteText(annotation) : "");
+  const annotationColorValue = annotation && (annotation.type === "highlight" || annotation.type === "note")
+    ? annotation.color ?? annotation.created_by?.color
+    : undefined;
+  let selectedColor = safeAnnotationColor(draft?.color)
+    ?? safeAnnotationColor(annotationColorValue)
+    ?? safeAnnotationColor(settings.annotatorColor)
+    ?? ANNOTATION_COLOR_PRESETS[0];
+  let todoStatus: "open" | "done" = draft?.status ?? (annotation?.type === "todo" ? annotation.status : "open");
+  let lastRect: DOMRect | null = options.anchorRect
+    ?? options.anchorElement?.getBoundingClientRect()
+    ?? options.anchorRange?.getBoundingClientRect()
+    ?? null;
+  let closed = false;
+  const anchorElement = options.anchorElement ?? null;
+  const anchorRange = options.anchorRange ?? null;
+  const kindLabel = annotationKindLabel(options.kind);
+
+  const editor = document.createElement("div");
+  editor.className = "annotation-editor";
+  editor.dataset.annotationId = annotation?.annotation_id ?? "";
+  editor.setAttribute("role", "dialog");
+  editor.setAttribute("aria-label", isEdit ? "Edit annotation" : options.kind === "todo" ? "New todo" : "New note");
+  editor.innerHTML = `
+    <div class="annotation-editor-header">
+      <span class="annotation-editor-title">
+        <span class="annotation-editor-icon" aria-hidden="true">${annotationKindIcon(options.kind, todoStatus === "done")}</span>
+        <span>${escapeHtml(isEdit ? kindLabel : `New ${kindLabel}`)}</span>
+      </span>
+      <button class="annotation-editor-close" type="button" aria-label="Close">&times;</button>
     </div>
-    ${textRef ? `<div class="annotation-popup-ref">${escapeHtml(textRef)}</div>` : ""}
-    ${mainBody ? `<div class="annotation-popup-body">${escapeHtml(mainBody)}</div>` : ""}
-    <div class="annotation-popup-actions">
-      ${anno.orphaned ? '<span class="annotation-popup-badge">Orphaned</span>' : ""}
-      <button class="annotation-popup-delete" data-id="${anno.annotation_id}">Delete</button>
+    ${options.quote ? `<div class="annotation-editor-quote">${escapeHtml(options.quote)}</div>` : ""}
+    ${options.kind === "todo" ? `<label class="annotation-editor-status"><input class="annotation-editor-done" type="checkbox"${todoStatus === "done" ? " checked" : ""} /> <span>Done</span></label>` : ""}
+    <textarea class="annotation-editor-input" rows="4" placeholder="${options.kind === "todo" ? "What needs to be done?" : "Write a note..."}"></textarea>
+    ${options.kind === "todo" ? "" : `<div class="annotation-editor-colors" role="group" aria-label="Highlight color"></div>`}
+    <div class="annotation-editor-error" role="alert" hidden></div>
+    <div class="annotation-editor-actions">
+      ${isEdit ? `<button class="annotation-editor-delete" type="button">Delete</button>` : ""}
+      <span class="annotation-editor-spacer"></span>
+      <button class="annotation-editor-cancel" type="button">Cancel</button>
+      <button class="annotation-editor-save" type="button">Save</button>
     </div>
   `;
+  const textarea = editor.querySelector(".annotation-editor-input") as HTMLTextAreaElement;
+  const errorEl = editor.querySelector(".annotation-editor-error") as HTMLElement;
+  const saveBtn = editor.querySelector(".annotation-editor-save") as HTMLButtonElement;
+  const cancelBtn = editor.querySelector(".annotation-editor-cancel") as HTMLButtonElement;
+  const deleteBtn = editor.querySelector(".annotation-editor-delete") as HTMLButtonElement | null;
+  const closeBtn = editor.querySelector(".annotation-editor-close") as HTMLButtonElement;
+  const doneBox = editor.querySelector(".annotation-editor-done") as HTMLInputElement | null;
+  textarea.value = initialText;
 
-  const closePopup = () => popup.remove();
-  popup.querySelector(".annotation-popup-close")?.addEventListener("click", closePopup);
-
-  popup.querySelector(".annotation-popup-delete")?.addEventListener("click", async () => {
-    await client.deleteItemAnnotation(currentItemId, anno.annotation_id);
-    currentAnnotations = currentAnnotations.filter((a) => a.annotation_id !== anno.annotation_id);
-    popup.remove();
-    const marks = Array.from(document.querySelectorAll(`mark[data-annotation-id="${anno.annotation_id}"]`));
-    for (const mark of marks) {
-      const parent = mark.parentNode;
-      if (!parent) continue;
-      while (mark.firstChild) {
-        parent.insertBefore(mark.firstChild, mark);
-      }
-      parent.removeChild(mark);
+  const colorsEl = editor.querySelector(".annotation-editor-colors") as HTMLElement | null;
+  if (colorsEl) {
+    for (const color of ANNOTATION_COLOR_PRESETS) {
+      const swatch = document.createElement("button");
+      swatch.type = "button";
+      swatch.className = "annotation-editor-swatch";
+      swatch.dataset.color = color;
+      swatch.style.background = color;
+      swatch.setAttribute("aria-label", `Color ${color}`);
+      swatch.setAttribute("aria-pressed", String(color === selectedColor));
+      if (color === selectedColor) swatch.classList.add("active");
+      swatch.addEventListener("click", () => {
+        selectedColor = color;
+        for (const other of Array.from(colorsEl.querySelectorAll<HTMLButtonElement>(".annotation-editor-swatch"))) {
+          const active = other.dataset.color === color;
+          other.classList.toggle("active", active);
+          other.setAttribute("aria-pressed", String(active));
+        }
+      });
+      colorsEl.append(swatch);
     }
-    renderAnnotationSidebar();
-  });
+  }
 
-  const outsideClick = (e: MouseEvent) => {
-    if (!popup.contains(e.target as Node) && e.target !== anchor) {
-      popup.remove();
-      document.removeEventListener("click", outsideClick);
+  const showError = (message: string): void => {
+    errorEl.textContent = message;
+    errorEl.hidden = false;
+  };
+  const clearError = (): void => {
+    errorEl.hidden = true;
+    errorEl.textContent = "";
+  };
+
+  const position = (): void => {
+    if (!lastRect) return;
+    if (anchorElement) {
+      if (!anchorElement.isConnected) return;
+      lastRect = anchorElement.getBoundingClientRect();
+    } else if (anchorRange) {
+      const rect = anchorRange.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) lastRect = rect;
+    }
+    const margin = 8;
+    const gap = 8;
+    const width = editor.offsetWidth;
+    const height = editor.offsetHeight;
+    if (!width || !height) return;
+    let left = lastRect.left + lastRect.width / 2 - width / 2;
+    let top = lastRect.bottom + gap;
+    if (top + height > globalThis.innerHeight - margin) {
+      top = lastRect.top - height - gap;
+    }
+    left = Math.max(margin, Math.min(left, globalThis.innerWidth - width - margin));
+    top = Math.max(margin, Math.min(top, globalThis.innerHeight - height - margin));
+    editor.style.left = `${left}px`;
+    editor.style.top = `${top}px`;
+  };
+
+  const onDocumentClick = (event: MouseEvent): void => {
+    const target = event.target as Node;
+    if (editor.contains(target)) return;
+    if (anchorElement && (target === anchorElement || anchorElement.contains(target))) return;
+    cleanup("cancel", false);
+  };
+
+  const cleanup = (reason: "cancel" | "saved", restoreToolbar: boolean): void => {
+    if (closed) return;
+    closed = true;
+    if (reason === "cancel") {
+      annotationDrafts.set(draftKey, { text: textarea.value, color: selectedColor, status: todoStatus });
+    }
+    document.removeEventListener("click", onDocumentClick);
+    globalThis.removeEventListener("scroll", position);
+    globalThis.removeEventListener("resize", position);
+    editor.remove();
+    activeAnnotationEditorClose = null;
+    if (reason === "cancel" && restoreToolbar && options.mode === "create" && anchorRange) {
+      const selection = globalThis.getSelection();
+      if (selection) {
+        selection.removeAllRanges();
+        selection.addRange(anchorRange);
+        const sectionEl = contentOutput.querySelector(`[data-section-id="${options.sectionId}"]`);
+        if (sectionEl) showAnnotationToolbar(selection, sectionEl as HTMLElement);
+      }
     }
   };
-  globalThis.setTimeout(() => document.addEventListener("click", outsideClick), 0);
 
-  anchor.insertAdjacentElement("afterend", popup);
+  const save = async (): Promise<void> => {
+    clearError();
+    const text = textarea.value.trim();
+    if (options.kind !== "highlight" && !text) {
+      showError("Please enter some text first.");
+      textarea.focus();
+      return;
+    }
+    if (!currentItemId || !currentDocId) {
+      showError("The reader is not ready yet.");
+      return;
+    }
+    const now = new Date().toISOString();
+    const author = {
+      name: settings.annotatorName,
+      source: "extension" as const,
+      color: settings.annotatorColor
+    };
+    let next: Annotation;
+    if (isEdit && annotation) {
+      if (annotation.type === "highlight") {
+        next = {
+          ...annotation,
+          note: text || undefined,
+          color: selectedColor,
+          created_by: annotation.created_by ?? author,
+          updated_at: now
+        };
+      } else if (annotation.type === "note") {
+        next = {
+          ...annotation,
+          note: text,
+          text_ref: annotation.text_ref ?? options.quote.slice(0, 500),
+          color: selectedColor,
+          created_by: annotation.created_by ?? author,
+          updated_at: now
+        };
+      } else if (annotation.type === "todo") {
+        next = {
+          ...annotation,
+          note: text,
+          status: todoStatus,
+          created_by: annotation.created_by ?? author,
+          updated_at: now
+        };
+      } else {
+        return;
+      }
+    } else if (options.kind === "todo") {
+      next = {
+        type: "todo",
+        annotation_id: crypto.randomUUID(),
+        doc_id: currentDocId,
+        section_id: options.sectionId,
+        note: text,
+        text_ref: options.quote.slice(0, 500),
+        status: todoStatus,
+        created_by: author,
+        created_at: now,
+        updated_at: now
+      };
+    } else {
+      next = {
+        type: "note",
+        annotation_id: crypto.randomUUID(),
+        doc_id: currentDocId,
+        section_id: options.sectionId,
+        note: text,
+        text_ref: options.quote.slice(0, 500),
+        color: selectedColor,
+        created_by: author,
+        created_at: now,
+        updated_at: now
+      };
+    }
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Saving...";
+    try {
+      const result = await client.saveItemAnnotation(currentItemId, next);
+      if (!result.saved) {
+        throw new Error("The server rejected this annotation (it may already exist).");
+      }
+      const index = currentAnnotations.findIndex((item) => item.annotation_id === next.annotation_id);
+      if (index >= 0) currentAnnotations[index] = next;
+      else currentAnnotations.push(next);
+      annotationDrafts.delete(draftKey);
+      cleanup("saved", false);
+      applyAnnotations(currentAnnotations);
+      showToast(isEdit ? "Annotation updated." : options.kind === "todo" ? "Todo saved." : "Note saved.", "success");
+      globalThis.getSelection()?.removeAllRanges();
+    } catch (error) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = "Save";
+      showError(`Could not save. ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
+  const removeAnnotation = async (): Promise<void> => {
+    if (!isEdit || !annotation) return;
+    if (deleteBtn) deleteBtn.disabled = true;
+    try {
+      await client.deleteItemAnnotation(currentItemId, annotation.annotation_id);
+    } catch (error) {
+      if (deleteBtn) deleteBtn.disabled = false;
+      showError(`Could not delete. ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    const snapshot: Annotation = { ...annotation };
+    annotationDrafts.delete(draftKey);
+    cleanup("saved", false);
+    currentAnnotations = currentAnnotations.filter((item) => item.annotation_id !== annotation.annotation_id);
+    applyAnnotations(currentAnnotations);
+    showToast("Annotation deleted.", "neutral", 6000, {
+      label: "Undo",
+      onClick: () => { void restoreDeletedAnnotation(snapshot); }
+    });
+  };
+
+  closeBtn.addEventListener("click", () => cleanup("cancel", true));
+  cancelBtn.addEventListener("click", () => cleanup("cancel", true));
+  saveBtn.addEventListener("click", () => { void save(); });
+  deleteBtn?.addEventListener("click", () => { void removeAnnotation(); });
+  doneBox?.addEventListener("change", () => {
+    todoStatus = doneBox.checked ? "done" : "open";
+    const iconEl = editor.querySelector(".annotation-editor-icon");
+    if (iconEl) iconEl.textContent = annotationKindIcon(options.kind, todoStatus === "done");
+  });
+  editor.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      cleanup("cancel", true);
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      void save();
+    }
+  });
+
+  document.body.append(editor);
+  position();
+  globalThis.addEventListener("scroll", position, { passive: true });
+  globalThis.addEventListener("resize", position);
+  globalThis.setTimeout(() => document.addEventListener("click", onDocumentClick), 0);
+  activeAnnotationEditorClose = (reason) => cleanup(reason, false);
+  textarea.focus();
+  textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+}
+
+async function restoreDeletedAnnotation(annotation: Annotation): Promise<void> {
+  try {
+    const result = await client.saveItemAnnotation(currentItemId, annotation);
+    if (!result.saved) {
+      throw new Error("The server rejected the restore.");
+    }
+    currentAnnotations.push(annotation);
+    applyAnnotations(currentAnnotations);
+    showToast("Annotation restored.", "success");
+  } catch (error) {
+    showToast(`Could not restore. ${error instanceof Error ? error.message : String(error)}`, "danger");
+  }
 }
 
 function applySummaryIndicators(): void {
@@ -1299,11 +2031,11 @@ function renderAnnotationSidebar(): void {
   annotLabel.className = "annotation-count-label";
   const summaryCount = countByType(currentAnnotations);
   const summaryLine = total === 0
-    ? "No highlights, notes, or summaries yet."
+    ? "No highlights, notes, todos, or summaries yet."
     : `${total} annotation${total === 1 ? "" : "s"} in this document`;
   const detailLine = total === 0
     ? "Start by selecting text in the reader."
-    : `${summaryCount.highlight} highlight${summaryCount.highlight === 1 ? "" : "s"} · ${summaryCount.note} note${summaryCount.note === 1 ? "" : "s"} · ${summaryCount.summary} summar${summaryCount.summary === 1 ? "y" : "ies"}`;
+    : `${summaryCount.highlight} highlight${summaryCount.highlight === 1 ? "" : "s"} · ${summaryCount.note} note${summaryCount.note === 1 ? "" : "s"} · ${summaryCount.todo} todo${summaryCount.todo === 1 ? "" : "s"} · ${summaryCount.summary} summar${summaryCount.summary === 1 ? "y" : "ies"}`;
   const annotMeta = documentCreate("div", summaryLine);
   annotMeta.className = "annotation-summary-meta";
   const annotDetail = documentCreate("div", detailLine);
@@ -1311,20 +2043,20 @@ function renderAnnotationSidebar(): void {
   summary.append(annotLabel, annotMeta, annotDetail);
 
   if (total === 0) {
-    const empty = documentCreate("div", "Select text to create your first highlight or note.");
+    const empty = documentCreate("div", "Select text to create your first highlight, note, or todo.");
     empty.className = "annotation-empty-state";
     container.append(summary, empty);
     return;
   }
 
-  const types = ["highlight", "note", "summary"] as const;
+  const types = ["highlight", "note", "todo", "summary"] as const;
   const filterBar = document.createElement("div");
   filterBar.className = "annotation-filter";
   for (const type of types) {
-    const count = currentAnnotations.filter((a) => a.type === type).length;
+    const count = currentAnnotations.filter((annotation) => annotationKind(annotation) === type).length;
     if (count === 0) continue;
     const btn = document.createElement("button");
-    btn.textContent = `${type[0].toUpperCase()}${type.slice(1)} ${count}`;
+    btn.textContent = `${annotationKindLabel(type)} ${count}`;
     btn.className = "annotation-filter-btn active";
     btn.title = `${count} ${type}(s)`;
     btn.addEventListener("click", () => {
@@ -1361,23 +2093,24 @@ function renderAnnotationSidebar(): void {
   }
 
   for (const anno of orderedAnnotations) {
+    const kind = annotationKind(anno);
+    const done = annotationTodoDone(anno);
     const item = document.createElement("div");
     item.className = "annotation-item";
-    item.dataset.type = anno.type;
+    item.dataset.type = kind;
     item.dataset.sectionId = anno.section_id;
+    if (done) item.classList.add("is-done");
 
     if (anno.type === "summary") {
       const level = sectionLevels.get(anno.section_id);
       if (level) item.classList.add(`summary-level-${level}`);
     }
 
-    const typeIcons: Record<string, string> = {"highlight":"◆","note":"✎","summary":"◈","tag":"#","bookmark":"★"};
-    const typeIcon = typeIcons[anno.type] ?? "•";
+    const typeIcon = annotationKindIcon(kind, done);
     const color = safeAnnotationColor(annotationColor(anno));
     const authorName = anno.created_by?.name ?? "convexwf";
-
-    const textRef = anno.type === "highlight" ? anno.text_ref : (anno as Annotation & { text_ref?: string }).text_ref;
-    const note = anno.type === "highlight" ? anno.note : anno.type === "note" || anno.type === "summary" ? anno.note : "";
+    const textRef = annotationTextRef(anno);
+    const note = annotationNoteText(anno);
     const body = note || textRef || "(empty)";
     const ref = textRef && note ? textRef : "";
     const timeLabel = formatShortTimestamp(anno.updated_at);
@@ -1392,7 +2125,7 @@ function renderAnnotationSidebar(): void {
       <div class="anno-item-top">
         <span class="anno-item-type"${color ? ` style="--anno-accent:${color}"` : ""}>
           <span class="anno-icon"${color ? ` style="color:${color}"` : ""}>${typeIcon}</span>
-          <strong>${escapeHtml(capitalizeLabel(anno.type))}</strong>
+          <strong>${escapeHtml(annotationKindLabel(kind))}</strong>
         </span>
         <span class="anno-item-section">${escapeHtml(authorName)}</span>
       </div>
@@ -1400,12 +2133,48 @@ function renderAnnotationSidebar(): void {
       <div class="anno-item-body">${escapeHtml(body)}</div>
       <div class="anno-item-meta">
         <span>${escapeHtml(timeLabel)}</span>
-        ${anno.orphaned ? '<span>Orphaned</span>' : ""}
+        ${anno.orphaned ? "<span>Orphaned</span>" : ""}
       </div>
     `;
+    if (anno.type === "todo") {
+      const toggle = document.createElement("label");
+      toggle.className = "anno-todo-toggle";
+      toggle.title = done ? "Mark as open" : "Mark as done";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.className = "anno-todo-checkbox";
+      checkbox.checked = done;
+      checkbox.addEventListener("click", (event) => event.stopPropagation());
+      checkbox.addEventListener("change", () => { void setTodoStatus(anno, checkbox.checked); });
+      const labelText = document.createElement("span");
+      labelText.textContent = "Done";
+      toggle.append(checkbox, labelText);
+      item.append(toggle);
+    }
     list.append(item);
   }
   container.append(list);
+}
+
+async function setTodoStatus(annotation: Annotation, done: boolean): Promise<void> {
+  if (annotation.type !== "todo") return;
+  const index = currentAnnotations.findIndex((item) => item.annotation_id === annotation.annotation_id);
+  if (index < 0) return;
+  const updated: Annotation = {
+    ...annotation,
+    status: done ? "done" : "open",
+    updated_at: new Date().toISOString()
+  };
+  currentAnnotations[index] = updated;
+  applyAnnotations(currentAnnotations);
+  try {
+    const result = await client.saveItemAnnotation(currentItemId, updated);
+    if (!result.saved) throw new Error("The server rejected the update.");
+  } catch (error) {
+    currentAnnotations[index] = annotation;
+    applyAnnotations(currentAnnotations);
+    showToast(`Could not update todo. ${error instanceof Error ? error.message : String(error)}`, "danger");
+  }
 }
 
 function toggleAnnotationType(container: HTMLElement, type: string, visible: boolean): void {
@@ -1427,23 +2196,21 @@ function annotationColor(annotation: Annotation): string | undefined {
   if (annotation.type === "highlight" || annotation.type === "note") {
     return annotation.color ?? annotation.created_by?.color;
   }
-  return annotation.created_by?.color;
+  return undefined;
 }
 
-function countByType(annotations: Annotation[]): { highlight: number; note: number; summary: number } {
+function countByType(annotations: Annotation[]): { highlight: number; note: number; todo: number; summary: number } {
   return annotations.reduce(
     (acc, annotation) => {
-      if (annotation.type === "highlight") acc.highlight += 1;
-      if (annotation.type === "note") acc.note += 1;
-      if (annotation.type === "summary") acc.summary += 1;
+      const kind = annotationKind(annotation);
+      if (kind === "highlight") acc.highlight += 1;
+      if (kind === "note") acc.note += 1;
+      if (kind === "todo") acc.todo += 1;
+      if (kind === "summary") acc.summary += 1;
       return acc;
     },
-    { highlight: 0, note: 0, summary: 0 }
+    { highlight: 0, note: 0, todo: 0, summary: 0 }
   );
-}
-
-function capitalizeLabel(value: string): string {
-  return value.charAt(0).toUpperCase() + value.slice(1);
 }
 
 function formatShortTimestamp(value: string): string {
@@ -1483,87 +2250,87 @@ function sourceSummary(item: KnowledgeItem | undefined, document: KnowledgeDocum
 
 function showAnnotationToolbar(selection: Selection, sectionEl: HTMLElement): void {
   removeAnnotationToolbar();
-  const range = selection.getRangeAt(0);
+  if (!selection.rangeCount) return;
+  const range = selection.getRangeAt(0).cloneRange();
+  const selectedText = selection.toString().trim();
+  const sectionId = sectionEl.dataset.sectionId;
+  if (!selectedText || !sectionId || !currentDocId) return;
   const rect = range.getBoundingClientRect();
   const toolbar = document.createElement("div");
   toolbar.id = "annotation-toolbar";
-  toolbar.style.cssText = `position:fixed;left:${rect.left + rect.width / 2 - 60}px;top:${rect.bottom + 6}px;z-index:200;`;
+  toolbar.style.cssText = "position:fixed;visibility:hidden;z-index:200;";
   toolbar.innerHTML = `
-    <button data-action="highlight">Highlight</button>
-    <button data-action="note">Note</button>
+    <button data-action="highlight" type="button">Highlight</button>
+    <button data-action="note" type="button">Note</button>
+    <button data-action="todo" type="button">Todo</button>
   `;
-  for (const btn of Array.from(toolbar.querySelectorAll("button"))) {
+  document.body.append(toolbar);
+  const width = toolbar.offsetWidth;
+  const height = toolbar.offsetHeight;
+  let left = rect.left + rect.width / 2 - width / 2;
+  let top = rect.bottom + 6;
+  if (top + height > globalThis.innerHeight - 8) {
+    top = rect.top - height - 6;
+  }
+  left = Math.max(8, Math.min(left, globalThis.innerWidth - width - 8));
+  top = Math.max(8, Math.min(top, globalThis.innerHeight - height - 8));
+  toolbar.style.left = `${left}px`;
+  toolbar.style.top = `${top}px`;
+  toolbar.style.visibility = "";
+  for (const btn of Array.from(toolbar.querySelectorAll<HTMLButtonElement>("button"))) {
     btn.addEventListener("click", async () => {
       const action = btn.dataset.action ?? "highlight";
-      const text = selection.toString().trim();
-      const sectionId = sectionEl.dataset.sectionId;
-      if (!text || !sectionId || !currentDocId) return;
-      await createAnnotationFromSelection(action, text, sectionId);
       removeAnnotationToolbar();
-      selection.removeAllRanges();
+      if (action === "note" || action === "todo") {
+        openAnnotationEditorForSelection(action, selectedText, sectionId, range);
+        return;
+      }
+      const annotation = buildHighlightAnnotation(selectedText, sectionId);
+      if (await saveNewAnnotation(annotation)) {
+        selection.removeAllRanges();
+      }
     });
   }
-  document.body.append(toolbar);
 }
 
 function removeAnnotationToolbar(): void {
   document.getElementById("annotation-toolbar")?.remove();
 }
 
-async function createAnnotationFromSelection(
-  action: string,
-  text: string,
-  sectionId: string
-): Promise<void> {
-  const annotationId = crypto.randomUUID();
+function buildHighlightAnnotation(text: string, sectionId: string): Annotation {
   const now = new Date().toISOString();
-  let annotation: Annotation;
-  if (action === "tag") {
-    const label = globalThis.prompt("Tag label:", text.slice(0, 50));
-    if (!label?.trim()) return;
-    annotation = {
-      type: "tag",
-      annotation_id: annotationId,
-      doc_id: currentDocId,
-      section_id: sectionId,
-      label: label.trim().slice(0, 50),
-      created_at: now,
-      updated_at: now
-    };
-  } else if (action === "note") {
-    const note = globalThis.prompt("Note text:", "");
-    if (!note?.trim()) return;
-    annotation = {
-      type: "note",
-      annotation_id: annotationId,
-      doc_id: currentDocId,
-      section_id: sectionId,
-      note: note.trim(),
-      text_ref: text.slice(0, 200),
-      color: settings.annotatorColor,
-      created_by: { name: settings.annotatorName, source: "extension", color: settings.annotatorColor },
-      created_at: now,
-      updated_at: now
-    };
-  } else {
-    annotation = {
-      type: "highlight",
-      annotation_id: annotationId,
-      doc_id: currentDocId,
-      section_id: sectionId,
-      text_ref: text.slice(0, 500),
-      color: settings.annotatorColor,
-      created_by: { name: settings.annotatorName, source: "extension", color: settings.annotatorColor },
-      created_at: now,
-      updated_at: now
-    };
-  }
+  return {
+    type: "highlight",
+    annotation_id: crypto.randomUUID(),
+    doc_id: currentDocId,
+    section_id: sectionId,
+    text_ref: text.slice(0, 500),
+    color: settings.annotatorColor,
+    created_by: {
+      name: settings.annotatorName,
+      source: "extension",
+      color: settings.annotatorColor
+    },
+    created_at: now,
+    updated_at: now
+  };
+}
+
+async function saveNewAnnotation(annotation: Annotation): Promise<boolean> {
+  if (!currentItemId) return false;
   try {
-    await client.saveItemAnnotation(currentItemId, annotation);
-  } catch {
-    return;
+    const result = await client.saveItemAnnotation(currentItemId, annotation);
+    if (!result.saved) {
+      showToast("Could not save. This annotation may already exist.", "danger");
+      return false;
+    }
+    currentAnnotations.push(annotation);
+    applyAnnotations(currentAnnotations);
+    return true;
+  } catch (error) {
+    showToast(`Could not save. ${error instanceof Error ? error.message : String(error)}`, "danger");
+    return false;
   }
-  await loadAndApplyAnnotations();
 }
 
 function buildExportMarkdown(markdown: string, annotations: Annotation[]): string {
@@ -1579,25 +2346,97 @@ function buildExportMarkdown(markdown: string, annotations: Annotation[]): strin
   for (const [type, annos] of grouped) {
     parts.push(`### ${type.charAt(0).toUpperCase() + type.slice(1)}s`, "");
     for (const anno of annos) {
-      const textRef = anno.type === "highlight" ? anno.text_ref : (anno as Annotation & { text_ref?: string }).text_ref;
-      const noteText2 = anno.type === "highlight" ? anno.note : anno.type === "note" || anno.type === "summary" ? anno.note : "";
+      const textRef = annotationTextRef(anno);
+      const noteText2 = annotationNoteText(anno);
       const body = [textRef, noteText2].filter(Boolean).join(" — ");
-      parts.push(`- [${type}] ${body || "(empty)"}`);
+      const todoPrefix = anno.type === "todo" ? (anno.status === "done" ? "[x] " : "[ ] ") : "";
+      parts.push(`- ${todoPrefix}[${type}] ${body || "(empty)"}`);
     }
     parts.push("");
   }
   return parts.join("\n");
 }
 
-async function loadCollectionContext(): Promise<void> {
+async function exportCurrentMarkdown(): Promise<void> {
+  const docId = currentDocId;
+  if (!docId || !currentDocument || exportButton.disabled || exportButton.classList.contains("is-loading")) return;
+  exportButton.disabled = true;
+  exportButton.classList.add("is-loading");
+  exportButton.setAttribute("aria-busy", "true");
+  exportButton.textContent = "正在获取 Markdown…";
   try {
-    let collectionIds: string[] = [];
+    if (!currentMarkdown) {
+      currentMarkdown = await fetchMarkdownWithRetry(docId);
+      if (docId !== currentDocId) return;
+      const cached = await getCachedReaderItem(currentReaderCacheKey);
+      if (cached) {
+        await putCachedReaderItem({
+          ...cached,
+          markdown: currentMarkdown,
+          cachedAt: Date.now(),
+          lastAccessedAt: Date.now()
+        });
+      } else if (currentReaderBootstrap) {
+        await putCachedReaderItem({
+          key: currentReaderCacheKey,
+          bootstrap: currentReaderBootstrap,
+          markdown: currentMarkdown,
+          cachedAt: Date.now(),
+          lastAccessedAt: Date.now()
+        });
+      }
+    }
+    const exportText = buildExportMarkdown(currentMarkdown, currentAnnotations);
+    if (docId !== currentDocId) return;
+    const blobUrl = URL.createObjectURL(new Blob([exportText], { type: "text/markdown;charset=utf-8" }));
+    objectUrls.add(blobUrl);
+    const link = document.createElement("a");
+    link.href = blobUrl;
+    link.download = `${safeMarkdownFilename(currentDocument.meta.title || currentItem?.title || "knowledge")}.md`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    globalThis.setTimeout(() => {
+      URL.revokeObjectURL(blobUrl);
+      objectUrls.delete(blobUrl);
+    }, 5000);
+    showToast("Markdown exported.", "success");
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error), "danger");
+  } finally {
+    exportButton.disabled = !currentDocument;
+    exportButton.classList.remove("is-loading");
+    exportButton.removeAttribute("aria-busy");
+    exportButton.textContent = "导出 Markdown";
+  }
+}
+
+async function fetchMarkdownWithRetry(docId: string): Promise<string> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await client.documentMarkdown(docId);
+    } catch (error) {
+      lastError = error;
+      const statusCode = error instanceof Error ? Number(/^\s*(\d{3})/u.exec(error.message)?.[1]) : 0;
+      if ((statusCode >= 400 && statusCode < 500 && statusCode !== 429) || attempt === 2) break;
+      await new Promise((resolve) => globalThis.setTimeout(resolve, 700 * (attempt + 1)));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Could not export Markdown.");
+}
+
+function safeMarkdownFilename(value: string): string {
+  const safe = value.replace(/[<>:"/\\|?*\u0000-\u001f]/gu, " ").replace(/\s+/gu, " ").trim();
+  return (safe || "knowledge").slice(0, 120);
+}
+
+async function loadCollectionContext(collectionIds: string[] = collectionIdsForCurrentItem): Promise<void> {
+  try {
+    collectionIds = [...collectionIds];
     let collectionLinks: Array<{ collectionId: string; title: string }> = [];
 
-    if (currentItem?.itemId) {
-      const detail = await client.item(currentItem.itemId);
-      collectionIds = detail.collectionIds ?? [];
-    } else {
+    if (!currentItem?.itemId) {
       readerCollectionOutput.textContent = "-";
       setCollectionNavigation(null);
       return;

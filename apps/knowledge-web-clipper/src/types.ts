@@ -258,6 +258,12 @@ export interface KnowledgeItemDetailResult {
   collectionIds?: string[];
 }
 
+export interface ReaderBootstrapResult extends KnowledgeItemDetailResult {
+  documentId: string | null;
+  outline: DocumentOutlineResult | null;
+  annotations: Annotation[];
+}
+
 export interface ReadingProgressUpdateResult {
   itemId: string;
   progress: ReadingProgressSnapshot;
@@ -484,7 +490,7 @@ export interface StoreClearParsedResult {
 
 // ---- Annotation types ----
 
-export type AnnotationType = "highlight" | "note" | "summary" | "tag" | "bookmark";
+export type AnnotationType = "highlight" | "note" | "todo" | "summary" | "tag" | "bookmark";
 
 export interface AnnotationCreator {
   name: string;
@@ -518,6 +524,20 @@ export interface NoteAnnotation extends AnnotationBase {
   note: string;
   text_ref?: string;
   color?: string;
+  created_at: string;
+  updated_at: string;
+  orphaned?: boolean;
+  orphaned_at?: string;
+}
+
+export interface TodoAnnotation extends AnnotationBase {
+  type: "todo";
+  annotation_id: string;
+  doc_id: string;
+  section_id: string;
+  note: string;
+  text_ref?: string;
+  status: "open" | "done";
   created_at: string;
   updated_at: string;
   orphaned?: boolean;
@@ -564,6 +584,7 @@ export interface BookmarkAnnotation extends AnnotationBase {
 export type Annotation =
   | HighlightAnnotation
   | NoteAnnotation
+  | TodoAnnotation
   | SummaryAnnotation
   | TagAnnotation
   | BookmarkAnnotation;

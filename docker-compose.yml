@@ -55,3 +55,31 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+  knowledge-vps-tunnel:
+    profiles:
+      - vps-tunnel
+    build:
+      context: ./ops/vps-tunnel
+    container_name: knowledge-vps-tunnel
+    restart: unless-stopped
+    init: true
+    depends_on:
+      knowledge-ingest-server:
+        condition: service_healthy
+    volumes:
+      - type: bind
+        source: ${USERPROFILE}/.ssh/knowledge-suite-vps-tunnel
+        target: /run/secrets/id_ed25519
+        read_only: true
+      - type: bind
+        source: ${USERPROFILE}/.ssh/known_hosts
+        target: /run/secrets/known_hosts
+        read_only: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

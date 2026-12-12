@@ -2,7 +2,9 @@ import { z } from "zod";
 
 // ── Annotation types ───────────────────────────────────────────────────────
 
-export type AnnotationType = "highlight" | "note" | "summary" | "tag" | "bookmark";
+export type AnnotationType = "highlight" | "note" | "todo" | "summary" | "tag" | "bookmark";
+
+export type TodoStatus = "open" | "done";
 
 export interface AnnotationCreator {
   name: string;
@@ -35,6 +37,13 @@ export interface NoteAnnotation extends AnnotationBase {
   color?: string;
 }
 
+export interface TodoAnnotation extends AnnotationBase {
+  type: "todo";
+  note: string;
+  text_ref?: string;
+  status: TodoStatus;
+}
+
 export interface SummaryAnnotation extends AnnotationBase {
   type: "summary";
   note: string;
@@ -54,6 +63,7 @@ export interface BookmarkAnnotation extends AnnotationBase {
 export type Annotation =
   | HighlightAnnotation
   | NoteAnnotation
+  | TodoAnnotation
   | SummaryAnnotation
   | TagAnnotation
   | BookmarkAnnotation;
@@ -107,6 +117,13 @@ export const NoteAnnotationSchema = AnnotationBaseSchema.extend({
   color: z.string().optional(),
 });
 
+export const TodoAnnotationSchema = AnnotationBaseSchema.extend({
+  type: z.literal("todo"),
+  note: z.string(),
+  text_ref: z.string().optional(),
+  status: z.enum(["open", "done"]).default("open"),
+});
+
 export const SummaryAnnotationSchema = AnnotationBaseSchema.extend({
   type: z.literal("summary"),
   note: z.string(),
@@ -126,6 +143,7 @@ export const BookmarkAnnotationSchema = AnnotationBaseSchema.extend({
 export const AnnotationSchema = z.discriminatedUnion("type", [
   HighlightAnnotationSchema,
   NoteAnnotationSchema,
+  TodoAnnotationSchema,
   SummaryAnnotationSchema,
   TagAnnotationSchema,
   BookmarkAnnotationSchema,

@@ -317,7 +317,7 @@ interface CollectionItemDetail extends CollectionItem {
   language?: string;
 }
 
-const STORE_SCHEMA_VERSION = 20;
+const STORE_SCHEMA_VERSION = 21;
 const LEGACY_ANNOTATION_CREATOR = { name: "convexwf", source: "legacy" as const, color: "#fff2a8" };
 
 export class InvalidOutlineError extends Error {
@@ -670,6 +670,18 @@ export class KnowledgeStore {
     const userVersion = this.database!.prepare("PRAGMA user_version").get() as { user_version: number } | undefined;
     const currentVersion = userVersion?.user_version ?? 0;
     if (currentVersion === STORE_SCHEMA_VERSION) return;
+    if (currentVersion === 20) {
+      this.database!.exec("BEGIN");
+      try {
+        this.migrateStoreSchema20();
+        this.database!.exec(`PRAGMA user_version = ${STORE_SCHEMA_VERSION}`);
+        this.database!.exec("COMMIT");
+      } catch (error) {
+        this.database!.exec("ROLLBACK");
+        throw error;
+      }
+      return;
+    }
     if (currentVersion !== 0) {
       throw new Error(`Unsupported store schema version ${currentVersion}; expected ${STORE_SCHEMA_VERSION}`);
     }
@@ -689,6 +701,17 @@ export class KnowledgeStore {
     } catch (error) {
       this.database!.exec("ROLLBACK");
       throw error;
+    }
+  }
+
+  private migrateStoreSchema20(): void {
+    const annotationsTable = this.database!.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'annotations'"
+    ).get();
+    if (!annotationsTable) return;
+    const columns = this.database!.prepare("PRAGMA table_info(annotations)").all() as Array<{ name: string }>;
+    if (!columns.some((column) => column.name === "status")) {
+      this.database!.exec("ALTER TABLE annotations ADD COLUMN status TEXT");
     }
   }
 
@@ -859,6 +882,7 @@ export class KnowledgeStore {
         label TEXT,
         ai_model TEXT,
         summary_level TEXT,
+        status TEXT,
         author_name TEXT NOT NULL DEFAULT 'convexwf',
         author_source TEXT NOT NULL DEFAULT 'legacy',
         author_color TEXT DEFAULT '#fff2a8',
@@ -3585,20 +3609,29 @@ export class KnowledgeStore {
       author_name: string | null;
       author_source: string | null;
       author_color: string | null;
+      status: string | null;
     }>;
     return rows.map((row) => {
-      const { author_name, author_source, author_color, ...annotation } = row;
+      const { author_name, author_source, author_color, status, orphaned, ...annotation } = row;
       const source = author_source === "extension" || author_source === "mcp" || author_source === "system"
         ? author_source
         : "legacy";
-      return {
+      const base = {
         ...annotation,
+        ...(orphaned ? { orphaned: true } : {}),
         created_by: {
           name: author_name?.trim() || "convexwf",
           source,
           ...(author_color ? { color: author_color } : {})
         }
-      } as Annotation;
+      };
+      if (base.type === "todo") {
+        return {
+          ...base,
+          status: status === "done" ? "done" : "open"
+        } as Annotation;
+      }
+      return base as Annotation;
     });
   }
 
@@ -3689,6 +3722,7 @@ export class KnowledgeStore {
       label: getLabel(nextAnnotation),
       ai_model: getAiModel(nextAnnotation),
       summary_level: getSummaryLevel(nextAnnotation),
+      status: getStatus(nextAnnotation),
       author_name: nextAnnotation.created_by?.name ?? "convexwf",
       author_source: nextAnnotation.created_by?.source ?? "legacy",
       author_color: nextAnnotation.created_by?.color ?? getColor(nextAnnotation),
@@ -3697,8 +3731,8 @@ export class KnowledgeStore {
       updated_at: nextAnnotation.updated_at
     };
     this.database!.prepare(`
-      INSERT INTO annotations (annotation_id, doc_id, section_id, type, text_ref, note, color, label, ai_model, summary_level, author_name, author_source, author_color, orphaned, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO annotations (annotation_id, doc_id, section_id, type, text_ref, note, color, label, ai_model, summary_level, status, author_name, author_source, author_color, orphaned, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(annotation_id) DO UPDATE SET
         section_id = excluded.section_id,
         type = excluded.type,
@@ -3708,6 +3742,7 @@ export class KnowledgeStore {
         label = excluded.label,
         ai_model = excluded.ai_model,
         summary_level = excluded.summary_level,
+        status = excluded.status,
         author_name = excluded.author_name,
         author_source = excluded.author_source,
         author_color = excluded.author_color,
@@ -3716,7 +3751,7 @@ export class KnowledgeStore {
     `).run(
       dbAnnotation.annotation_id, dbAnnotation.doc_id, dbAnnotation.section_id,
       dbAnnotation.type, dbAnnotation.text_ref, dbAnnotation.note, dbAnnotation.color,
-      dbAnnotation.label, dbAnnotation.ai_model, dbAnnotation.summary_level,
+      dbAnnotation.label, dbAnnotation.ai_model, dbAnnotation.summary_level, dbAnnotation.status,
       dbAnnotation.author_name, dbAnnotation.author_source, dbAnnotation.author_color,
       dbAnnotation.orphaned, dbAnnotation.created_at, dbAnnotation.updated_at
     );
@@ -4302,7 +4337,7 @@ function ignoreMissing(error: unknown): void {
 function getTextRef(annotation: Annotation): string | null {
   return annotation.type === "highlight"
     ? annotation.text_ref
-    : annotation.type === "note"
+    : annotation.type === "note" || annotation.type === "todo"
       ? (annotation.text_ref ?? null)
       : null;
 }
@@ -4310,13 +4345,17 @@ function getTextRef(annotation: Annotation): string | null {
 function getNote(annotation: Annotation): string | null {
   return annotation.type === "highlight"
     ? (annotation.note ?? null)
-    : annotation.type === "note" || annotation.type === "summary"
+    : annotation.type === "note" || annotation.type === "todo" || annotation.type === "summary"
       ? annotation.note
       : null;
 }
 
 function getColor(annotation: Annotation): string | null {
   return annotation.type === "highlight" || annotation.type === "note" ? (annotation.color ?? null) : null;
+}
+
+function getStatus(annotation: Annotation): string | null {
+  return annotation.type === "todo" ? annotation.status : null;
 }
 
 function getLabel(annotation: Annotation): string | null {

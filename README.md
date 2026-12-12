@@ -59,7 +59,7 @@ on request.
 # One-time setup:
 #   chrome://extensions -> enable Developer mode ->
 #   Load unpacked -> apps/knowledge-capture-relay
-# Allow-list is currently https://www.xiaoheihe.cn/*
+# See apps/knowledge-capture-relay/manifest.json for allowed sites.
 
 npm run capture -- https://www.xiaoheihe.cn/app/bbs/link/196383163 --save
 npm run capture -- <url> --quiet
@@ -78,6 +78,9 @@ Full walkthrough, token cost, latency and security notes:
 Switch to the **Saved** tab to browse all previously saved clips. Each clip
 shows title, URL, state (Parsed / Raw only), and timestamps. Use the
 **More** menu to copy Markdown, delete, or purge a clip.
+
+Reader/List caching, weak-network behavior, and cache limits are described in
+[docs/reader-weak-network.zh-CN.md](docs/reader-weak-network.zh-CN.md).
 
 ### Search Mode
 
@@ -166,8 +169,11 @@ queries.
 
 ### Annotations
 
-Highlight, tag, and annotate sections within saved documents. View all
-annotations per document in the annotations panel.
+Highlight text, attach a note, or create a todo from the selection
+toolbar. Notes and todos support multi-line editing in place, todos can be
+checked off, and every annotation is editable or deletable from the
+annotations panel. The annotations page provides a document-wide index
+with filters by highlight, note, and todo.
 
 ### Cloud Mirror Sync
 
@@ -228,6 +234,30 @@ Open the extension options page (`chrome://extensions` → **Details** →
 | `KNOWLEDGE_MAX_GITHUB_ASSET_BYTES` | `20971520` | Max private image proxy response size |
 
 ## Server Management
+
+The optional `vps-tunnel` Compose profile keeps a restricted SSH reverse
+tunnel open from the local Knowledge Suite to `vps-main`. The sidecar restarts
+after dropped SSH connections and Docker restarts. To enable it, set
+`COMPOSE_PROFILES=vps-tunnel` in `.env`, then run:
+
+```bash
+docker compose up -d --build knowledge-vps-tunnel
+```
+
+The sidecar reads the dedicated key from
+`%USERPROFILE%\.ssh\knowledge-suite-vps-tunnel` and the pinned VPS host key
+from `%USERPROFILE%\.ssh\known_hosts`. To disable it, remove
+`vps-tunnel` from `COMPOSE_PROFILES`, then stop the sidecar:
+
+```bash
+docker compose --profile vps-tunnel stop knowledge-vps-tunnel
+```
+
+The local computer must remain on and connected for the public endpoint to
+serve requests.
+
+See the [vps-main reverse tunnel guide](docs/vps-main-tunnel.zh-CN.md) for the
+request path, network rules, and troubleshooting steps.
 
 The server always runs in Docker:
 

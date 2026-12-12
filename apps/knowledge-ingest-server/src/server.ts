@@ -594,6 +594,31 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
     });
   });
 
+  app.get("/api/reader-list/bootstrap", async (request) => {
+    const query = request.query as {
+      sourceType?: string;
+      tag?: string;
+      page?: string;
+      pageSize?: string;
+      category?: string;
+    };
+    const [page, tags] = await Promise.all([
+      store.listReaderEntries({
+        sourceType: query.sourceType,
+        tag: query.tag,
+        page: query.page ? Number(query.page) : undefined,
+        pageSize: query.pageSize ? Number(query.pageSize) : undefined
+      }),
+      store.listTags(query.category)
+    ]);
+    return {
+      ...page,
+      tags,
+      categories,
+      defaultCategory: "default" as const
+    };
+  });
+
   app.get("/api/tags", async (request, reply) => {
     const query = request.query as { category?: string };
     if (query.category && !categories.includes(query.category)) {
@@ -605,6 +630,33 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
   app.get("/api/items/:itemId", async (request) => {
     const params = request.params as { itemId: string };
     return store.loadItemDetail(params.itemId);
+  });
+
+  app.get("/api/reader/:itemId/bootstrap", async (request, reply) => {
+    const params = request.params as { itemId: string };
+    const detail = await store.loadItemDetail(params.itemId);
+    const documentId = detail.document?.doc_id ?? detail.item.activeDocId ?? null;
+    const [outline, annotations] = documentId
+      ? await Promise.all([
+        store.loadOutline(documentId),
+        store.loadAnnotations(documentId)
+      ])
+      : [undefined, []];
+    const result = {
+      ...detail,
+      documentId,
+      outline: outline ?? null,
+      annotations
+    };
+    const etag = `"${sha256Text(JSON.stringify(result))}"`;
+    reply
+      .header("etag", etag)
+      .header("cache-control", "private, no-cache")
+      .header("access-control-expose-headers", "etag");
+    if (matchesEtag(request.headers["if-none-match"], etag)) {
+      return reply.code(304).send();
+    }
+    return reply.send(result);
   });
 
   app.get("/api/items/:itemId/reading-progress", async (request, reply) => {
