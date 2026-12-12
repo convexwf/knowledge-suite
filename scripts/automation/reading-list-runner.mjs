@@ -1,11 +1,13 @@
 #!/usr/bin/env node
-// Import the articles recommended in docs/agent-risk-finance-reading-list.zh-CN.md
-// into Knowledge Suite, one collection per top-level section of that document.
+// Import the articles listed in a reading-list data file into Knowledge Suite.
 //
-// The document is the source list: links are read from it on every run, so
-// editing the document changes what the next run imports. Entries that point
-// at a site index (blog home, archive, tag page) are skipped by default;
-// collecting a whole blog needs a per-site runner like the ones next to this file.
+// The data file (scripts/automation/reading-lists/agent-risk-finance.json) is
+// generated from the human-maintained Markdown list with --write-data and is
+// the only input this runner reads; --check-data fails when the document and
+// the data file disagree, so prose edits cannot silently change an import.
+// Entries that point at a site index (blog home, archive, tag page) are
+// skipped by default; collecting a whole blog needs a per-site runner like the
+// ones next to this file.
 //
 // Unlike those runners this one talks to Knowledge Suite directly, because it
 // only needs single pages and no list expansion in a browser:
@@ -14,10 +16,15 @@
 //            relay allow-list.
 //   fetch  – POST /api/collections/pages with server_fetch: plain HTTP from the server.
 //   auto   – relay when the extension is connected and allows the host, else fetch.
+// Per-host preferences (for example "capture": "relay", "requiresRelay": true)
+// live in the data file's "hosts" object instead of in this script.
 //
 // Usage: node scripts/automation/reading-list-runner.mjs [options]
+//   --check-data         Verify the data file matches the document; import nothing
+//   --write-data         Regenerate the data file from the document, then exit
 //   --dry-run            Preview every page and report; save nothing
 //   --capture <mode>     auto | relay | fetch (default auto)
+//   --collection-by <by> site | section (default site)
 //   --section <text>     Only sections whose title contains <text>
 //   --include-index      Also import site index pages
 //   --category <name>    Registered category to save into (default: default)
@@ -29,31 +36,45 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_SKIP_SECTIONS,
+  buildReadingListData,
+  collectionFor,
+  collectionKey,
+  compareReadingListData,
+  parseReadingList,
+  siteOf,
+} from "./lib/reading-list.mjs";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const suiteRoot = resolve(scriptDir, "../..");
-const DOC_PATH = join(suiteRoot, "docs", "agent-risk-finance-reading-list.zh-CN.md");
-const DOC_URL = "https://github.com/convexwf/knowledge-suite/blob/master/docs/agent-risk-finance-reading-list.zh-CN.md";
-const COLLECTION_PREFIX = "阅读清单";
-const SOURCE = "agent-risk-finance-reading-list";
+const DATA_PATH = join(scriptDir, "reading-lists", "agent-risk-finance.json");
 const runtimeDir = join(suiteRoot, "tmp", "automation", "reading-list");
 const logFile = join(runtimeDir, "runner.jsonl");
+
+// Used when --write-data bootstraps the data file.
+const DEFAULT_DATA = {
+  version: 1,
+  source: "agent-risk-finance-reading-list",
+  document: "docs/agent-risk-finance-reading-list.zh-CN.md",
+  documentUrl: "https://github.com/convexwf/knowledge-suite/blob/master/docs/agent-risk-finance-reading-list.zh-CN.md",
+  collectionPrefix: "阅读清单",
+  skipSections: DEFAULT_SKIP_SECTIONS,
+  hosts: {},
+  entries: [],
+};
 
 // A page shorter than this after parsing is treated as blocked or empty, not as an article.
 const MIN_ARTICLE_CHARS = 800;
 const REQUEST_TIMEOUT_MS = 120000;
-// Hosts whose article body is rendered by JavaScript: a plain server fetch
-// returns only part of the page, so a fetch result there is flagged.
-const RENDERED_HOSTS = new Set(["bigquant.com"]);
-const INDEX_PATH_NAMES = new Set([
-  "blog", "posts", "writing", "archive", "research", "insights", "wiki", "doc", "updates",
-  "foundation", "coding-agents", "hello-agents", "agents", "jingdongkeji", "zh",
-]);
 
 export function parseArgs(argv) {
   const args = {
+    checkData: false,
+    writeData: false,
     dryRun: false,
     capture: "auto",
+    collectionBy: "site",
     section: undefined,
     includeIndex: false,
     category: "default",
@@ -64,9 +85,12 @@ export function parseArgs(argv) {
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
-    if (arg === "--dry-run") args.dryRun = true;
+    if (arg === "--check-data") args.checkData = true;
+    else if (arg === "--write-data") args.writeData = true;
+    else if (arg === "--dry-run") args.dryRun = true;
     else if (arg === "--include-index") args.includeIndex = true;
     else if (arg === "--capture") args.capture = argv[++index];
+    else if (arg === "--collection-by") args.collectionBy = argv[++index];
     else if (arg === "--section") args.section = argv[++index];
     else if (arg === "--category") args.category = argv[++index];
     else if (arg === "--limit") args.limit = Number(argv[++index]);
@@ -78,6 +102,9 @@ export function parseArgs(argv) {
   if (!["auto", "relay", "fetch"].includes(args.capture)) {
     throw new Error("--capture must be auto, relay or fetch");
   }
+  if (!["site", "section"].includes(args.collectionBy)) {
+    throw new Error("--collection-by must be site or section");
+  }
   if (args.limit !== undefined && !(Number.isInteger(args.limit) && args.limit > 0)) {
     throw new Error("--limit must be a positive integer");
   }
@@ -85,66 +112,60 @@ export function parseArgs(argv) {
   return args;
 }
 
-/** True for site entry points (home, archive, tag pages) rather than single articles. */
-export function isIndexPage(value) {
-  const segments = new URL(value).pathname.split("/").filter(Boolean);
-  if (segments.length === 0) return true;
-  return INDEX_PATH_NAMES.has(segments[segments.length - 1].toLowerCase());
-}
-
-/**
- * Read the list entries of the document. Only the reading sections are used;
- * the evaluation notes at the end contain links that are not reading material.
- */
-export function parseReadingList(markdown) {
-  const entries = [];
-  const seen = new Set();
-  let section;
-  let group;
-  for (const line of markdown.split(/\r?\n/)) {
-    const heading = /^(#{2,4})\s+(.+?)\s*$/.exec(line);
-    if (heading) {
-      if (heading[1].length === 2) {
-        section = heading[2];
-        group = undefined;
-      } else {
-        group = heading[2];
-      }
-      continue;
+async function readData() {
+  try {
+    return JSON.parse(await readFile(DATA_PATH, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      throw new Error(`Reading list data file is missing: ${DATA_PATH}\nRun with --write-data to generate it.`);
     }
-    if (!section || /^(文档信息|目录|整理口径|Knowledge 与 adapter 评估)$/.test(section)) continue;
-    const item = /^-\s+\[(.+?)\]\((https:\/\/[^)\s]+)\)\s*[：:]?\s*(.*)$/.exec(line);
-    if (!item) continue;
-    const url = item[2];
-    if (seen.has(url)) continue;
-    seen.add(url);
-    entries.push({
-      section,
-      group,
-      title: item[1],
-      url,
-      note: item[3] || undefined,
-      kind: isIndexPage(url) ? "index" : "article",
-    });
+    throw error;
   }
-  return entries;
 }
 
-function sectionSlug(section) {
-  // Collections are identified by their root URL; the fragment is dropped when
-  // URLs are normalised, so the section goes into the query string.
-  return encodeURIComponent(section);
+async function readDocument(data) {
+  if (!data.document) throw new Error(`Data file ${DATA_PATH} has no "document" field.`);
+  const documentPath = resolve(suiteRoot, data.document);
+  return { documentPath, markdown: await readFile(documentPath, "utf8") };
 }
 
-export function collectionTarget(entry, orderIndex) {
-  return {
-    title: `${COLLECTION_PREFIX} · ${entry.section}`,
-    rootUrl: `${DOC_URL}?section=${sectionSlug(entry.section)}`,
-    strategy: "create",
-    orderIndex,
-    depth: 1,
-    source: entry.group ? `${SOURCE}: ${entry.group}` : SOURCE,
-  };
+/** Compare the committed data file with the document it was generated from. */
+export async function checkData(data) {
+  const { documentPath, markdown } = await readDocument(data);
+  const skipSections = data.skipSections;
+  const entries = parseReadingList(markdown, { skipSections });
+  const report = compareReadingListData(data, entries, { skipSections });
+  if (report.ok) {
+    return { ok: true, entries: entries.length, documentPath };
+  }
+  const lines = [`Reading list data is out of date with ${documentPath}:`];
+  if (report.missing.length) lines.push(`  ${report.missing.length} link(s) missing from the data file (run --write-data):`);
+  for (const url of report.missing.slice(0, 10)) lines.push(`    + ${url}`);
+  if (report.extra.length) lines.push(`  ${report.extra.length} link(s) no longer in the document (run --write-data):`);
+  for (const url of report.extra.slice(0, 10)) lines.push(`    - ${url}`);
+  if (report.changed.length) lines.push(`  ${report.changed.length} entry/entries changed (run --write-data):`);
+  for (const url of report.changed.slice(0, 10)) lines.push(`    ~ ${url}`);
+  if (report.orderMismatch) lines.push("  Entry order differs from the document (run --write-data).");
+  if (report.skipMismatch) lines.push("  The skipSections settings differ from the data file.");
+  return { ok: false, message: lines.join("\n") };
+}
+
+/** Regenerate the data file from the document, keeping hand-tuned host settings. */
+export async function writeData(previous) {
+  const documentPath = resolve(suiteRoot, previous.document);
+  const markdown = await readFile(documentPath, "utf8");
+  const next = buildReadingListData({
+    markdown,
+    previous,
+    document: previous.document,
+    documentUrl: previous.documentUrl,
+    source: previous.source,
+    collectionPrefix: previous.collectionPrefix,
+    skipSections: previous.skipSections,
+  });
+  await mkdir(dirname(DATA_PATH), { recursive: true });
+  await writeFile(DATA_PATH, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+  return { entries: next.entries.length, documentPath };
 }
 
 async function writeLog(level, event, fields = {}) {
@@ -205,12 +226,17 @@ function relayCanFallBack(result) {
   return /host not allowed|agent_unavailable|capture_blocked|timed out|timeout/i.test(message);
 }
 
-async function processEntry(api, args, entry, orderIndex, relayConnected) {
-  const collection = collectionTarget(entry, orderIndex);
+/** Capture modes to try for an entry, honouring per-host preferences from the data file. */
+export function captureModesFor(entry, { capture, relayConnected, hostConfig }) {
+  if (capture !== "auto") return [capture];
+  if (hostConfig?.capture === "fetch") return ["fetch"];
+  if (hostConfig?.capture === "relay") return relayConnected ? ["relay", "fetch"] : ["fetch"];
+  return relayConnected ? ["relay", "fetch"] : ["fetch"];
+}
+
+async function processEntry(api, args, entry, collection, hostConfig, relayConnected) {
   const category = args.category === "default" ? {} : { category: args.category };
-  const modes = args.capture === "auto"
-    ? (relayConnected ? ["relay", "fetch"] : ["fetch"])
-    : [args.capture];
+  const modes = captureModesFor(entry, { capture: args.capture, relayConnected, hostConfig });
   const attempts = [];
 
   for (const mode of modes) {
@@ -228,8 +254,11 @@ async function processEntry(api, args, entry, orderIndex, relayConnected) {
       attempts.push({ mode, error: `only ${stats.chars} characters parsed; treated as blocked or empty` });
       continue;
     }
-    if (mode === "fetch" && RENDERED_HOSTS.has(new URL(entry.url).hostname)) {
-      attempts.push({ mode, warning: "page is rendered in the browser; server fetch is partial, use the relay for the full text" });
+    if (mode === "fetch" && hostConfig?.requiresRelay) {
+      attempts.push({
+        mode,
+        warning: hostConfig.note ?? "page is rendered in the browser; server fetch is partial, use the relay for the full text",
+      });
     }
     const alreadySaved = preview.json.status?.state === "parsed";
     if (args.dryRun) {
@@ -263,11 +292,11 @@ async function processEntry(api, args, entry, orderIndex, relayConnected) {
   return { ok: false, attempts };
 }
 
-async function run(args) {
+async function run(args, data) {
   await mkdir(runtimeDir, { recursive: true });
   const api = createApi(args);
-  const all = parseReadingList(await readFile(DOC_PATH, "utf8"));
-  if (all.length === 0) throw new Error(`No reading-list links found in ${DOC_PATH}; refusing to continue.`);
+  const all = data.entries ?? [];
+  if (all.length === 0) throw new Error(`No entries in ${DATA_PATH}; run --write-data first.`);
 
   let entries = all.filter((entry) => args.includeIndex || entry.kind === "article");
   if (args.section) entries = entries.filter((entry) => entry.section.includes(args.section));
@@ -286,6 +315,7 @@ async function run(args) {
     server: args.server,
     dryRun: args.dryRun,
     capture: args.capture,
+    collectionBy: args.collectionBy,
     relayConnected,
     category: args.category,
     listedLinks: all.length,
@@ -293,15 +323,24 @@ async function run(args) {
     skippedIndexPages: args.includeIndex ? 0 : all.filter((entry) => entry.kind === "index").length,
   });
 
-  const orderBySection = new Map();
+  const orderByCollection = new Map();
   const failures = [];
   const counts = {};
   for (const entry of entries) {
-    const orderIndex = orderBySection.get(entry.section) ?? 0;
-    orderBySection.set(entry.section, orderIndex + 1);
+    const key = collectionKey(entry, args.collectionBy);
+    const orderIndex = orderByCollection.get(key) ?? 0;
+    orderByCollection.set(key, orderIndex + 1);
+    const collection = collectionFor(entry, {
+      collectionBy: args.collectionBy,
+      prefix: data.collectionPrefix,
+      documentUrl: data.documentUrl,
+      source: data.source,
+      orderIndex,
+    });
+    const hostConfig = data.hosts?.[siteOf(entry.url)];
     let result;
     try {
-      result = await processEntry(api, args, entry, orderIndex, relayConnected);
+      result = await processEntry(api, args, entry, collection, hostConfig, relayConnected);
     } catch (error) {
       result = { ok: false, attempts: [{ mode: "request", error: String(error?.message ?? error).slice(0, 300) }] };
     }
@@ -310,6 +349,7 @@ async function run(args) {
       await writeLog("info", result.action, {
         url: entry.url,
         section: entry.section,
+        collection: collection.title,
         mode: result.mode,
         title: result.title,
         chars: result.chars,
@@ -324,6 +364,7 @@ async function run(args) {
 
   await writeLog(failures.length ? "warn" : "info", args.dryRun ? "dry_run_complete" : "run_complete", {
     entries: entries.length,
+    collections: orderByCollection.size,
     ...counts,
     failures: failures.length,
     failedUrls: failures.map((failure) => failure.url),
@@ -346,10 +387,31 @@ if (invokedDirectly) {
     process.stdout.write(`${header}\n`);
     process.exit(0);
   }
-  run(args).then((exitCode) => {
-    process.exitCode = exitCode;
-  }).catch(async (error) => {
+  try {
+    let data;
+    try {
+      data = await readData();
+    } catch (error) {
+      if (!args.writeData) throw error;
+      data = DEFAULT_DATA;
+    }
+    if (args.writeData) {
+      const result = await writeData(data);
+      process.stdout.write(`Wrote ${DATA_PATH} (${result.entries} entries from ${result.documentPath}).\n`);
+      process.exit(0);
+    }
+    if (args.checkData) {
+      const result = await checkData(data);
+      if (result.ok) {
+        process.stdout.write(`Reading list data matches ${result.documentPath} (${result.entries} entries).\n`);
+        process.exit(0);
+      }
+      process.stderr.write(`${result.message}\n`);
+      process.exit(1);
+    }
+    process.exitCode = await run(args, data);
+  } catch (error) {
     await writeLog("error", "run_failed", { message: String(error?.stack ?? error).slice(0, 2000) });
     process.exitCode = 1;
-  });
+  }
 }

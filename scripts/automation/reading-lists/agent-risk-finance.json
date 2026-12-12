@@ -1,0 +1,696 @@
+{
+  "version": 1,
+  "source": "agent-risk-finance-reading-list",
+  "document": "docs/agent-risk-finance-reading-list.zh-CN.md",
+  "documentUrl": "https://github.com/convexwf/knowledge-suite/blob/master/docs/agent-risk-finance-reading-list.zh-CN.md",
+  "collectionPrefix": "阅读清单",
+  "skipSections": [
+    "文档信息",
+    "目录",
+    "整理口径",
+    "Knowledge 与 adapter 评估"
+  ],
+  "hosts": {
+    "bigquant.com": {
+      "capture": "relay",
+      "requiresRelay": true,
+      "note": "正文由浏览器渲染，server_fetch 只能拿到部分正文"
+    }
+  },
+  "entries": [
+    {
+      "section": "大模型与 Agent",
+      "group": "国际",
+      "title": "OpenAI Research",
+      "url": "https://openai.com/research/",
+      "note": "模型研究与进展。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国际",
+      "title": "OpenAI Cookbook：Agents",
+      "url": "https://developers.openai.com/cookbook/topic/agents",
+      "note": "Agent 架构和动手开发案例。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国际",
+      "title": "Anthropic Research",
+      "url": "https://www.anthropic.com/research",
+      "note": "Agent 设计、上下文工程、评估与可靠性。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国际",
+      "title": "Google DeepMind Research",
+      "url": "https://deepmind.google/research/",
+      "note": "模型与智能体研究。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国际",
+      "title": "Google Research Blog",
+      "url": "https://research.google/blog/",
+      "note": "研究论文、实验结论与多智能体等主题。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国际",
+      "title": "Hugging Face Blog",
+      "url": "https://huggingface.co/blog",
+      "note": "开源模型、训练推理工具、Agent 教程和社区项目。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国际",
+      "title": "LangChain Blog",
+      "url": "https://www.langchain.com/blog",
+      "note": "Agent 工作流、上下文管理、评估和生产实践。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国内",
+      "title": "Qwen Blog",
+      "url": "https://qwenlm.github.io/",
+      "note": "通义千问模型发布、训练方法和技术报告。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国内",
+      "title": "DeepSeek 技术更新与 API 文档",
+      "url": "https://api-docs.deepseek.com/updates/",
+      "note": "模型/API 更新和开发方式。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国内",
+      "title": "Kimi Research Blog",
+      "url": "https://www.kimi.com/en/blog/",
+      "note": "模型、Agent、强化学习和推理基础设施。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国内",
+      "title": "字节 Seed 技术博客",
+      "url": "https://seed.bytedance.com/en/blog_list/foundation",
+      "note": "Seed 模型、Agent 与多模态技术发布。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国内",
+      "title": "智谱 / Z.ai Research",
+      "url": "https://www.zhipuai.cn/zh/research",
+      "note": "GLM、Agentic LLM、长任务和推理基础设施。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国内",
+      "title": "美团技术团队",
+      "url": "https://tech.meituan.com/",
+      "note": "工程实践、Agent 评测、AI Coding 和大模型落地。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国内",
+      "title": "Datawhale Hello-Agents",
+      "url": "https://datawhalechina.github.io/hello-agents/",
+      "note": "开源 Agent 学习教程，覆盖基础、记忆、上下文工程、评估和实战。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国内个人作者",
+      "title": "袁朝发：chaofa 用代码打点酱油",
+      "url": "https://yuanchaofa.com/",
+      "note": "模型原理与 Agent 工程。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国内个人作者",
+      "title": "Agent Prompt Caching 系列",
+      "url": "https://yuanchaofa.com/post/prompt-cache-design-for-llm-agents",
+      "note": "工具定义、上下文布局和缓存命中。",
+      "kind": "article"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国内个人作者",
+      "title": "苏剑林：科学空间",
+      "url": "https://kexue.fm/",
+      "note": "模型架构、训练方法和数学推导，适合补 RoPE、Attention、优化器等基础。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国内个人作者",
+      "title": "宝玉的分享·个人原创",
+      "url": "https://baoyu.ai/blog",
+      "note": "AI 编程、Agent 使用和开发流程复盘。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国内个人作者",
+      "title": "Guangzheng Li 个人博客",
+      "url": "https://guangzhengli.com/",
+      "note": "独立开发、MCP、GPT 应用和模型缓存实践。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国内个人作者",
+      "title": "Mark：滿紙方糖言",
+      "url": "https://blog.mygraphql.com/zh/",
+      "note": "个人技术博客。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国内个人作者",
+      "title": "亲自开发 AI Agent 与 AI Coding 项目的半年复盘",
+      "url": "https://blog.mygraphql.com/zh/posts/ai/aiagent-design/everlingo-dev-story/",
+      "note": "Agent 项目的实际工程取舍。",
+      "kind": "article"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国内个人作者",
+      "title": "Justin3go 个人博客",
+      "url": "https://justin3go.com/blog",
+      "note": "Agent 记忆、上下文压缩和 Harness。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国外个人作者",
+      "title": "Simon Willison’s Weblog",
+      "url": "https://simonwillison.net/",
+      "note": "LLM、Coding Agent、安全和工具实践。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国外个人作者",
+      "title": "Coding Agents 专题",
+      "url": "https://simonwillison.net/tags/coding-agents/",
+      "note": "Coding Agent 相关实践文章。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国外个人作者",
+      "title": "Agentic Engineering Patterns",
+      "url": "https://simonwillison.net/guides/agentic-engineering-patterns/",
+      "note": "Agentic Engineering 实践指南。",
+      "kind": "article"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国外个人作者",
+      "title": "Mario Zechner 个人博客",
+      "url": "https://mariozechner.at/posts/",
+      "note": "Pi 作者关于 Coding Agent 的构建经验。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国外个人作者",
+      "title": "MCP vs CLI 实测",
+      "url": "https://mariozechner.at/posts/2025-08-15-mcp-vs-cli/",
+      "note": "MCP 与 CLI 的实践比较。",
+      "kind": "article"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国外个人作者",
+      "title": "Hamel Husain 个人博客",
+      "url": "https://hamel.dev/",
+      "note": "Agent 评估、错误分析和产品调试。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国外个人作者",
+      "title": "AI Evals 指南",
+      "url": "https://hamel.dev/blog/posts/evals-faq/",
+      "note": "线上 Agent 评估与调试。",
+      "kind": "article"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国外个人作者",
+      "title": "Jason Liu：Writing",
+      "url": "https://jxnl.co/writing/",
+      "note": "上下文工程、Agentic RAG 和工具返回内容设计。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国外个人作者",
+      "title": "上下文工程系列",
+      "url": "https://jxnl.co/writing/2025/08/28/context-engineering-index/",
+      "note": "上下文工程专题文章索引。",
+      "kind": "article"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国外个人作者",
+      "title": "Eugene Yan：Writing",
+      "url": "https://eugeneyan.com/writing/",
+      "note": "生产环境 LLM 应用、数据与评估。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国外个人作者",
+      "title": "Lilian Weng：Lil’Log",
+      "url": "https://lilianweng.github.io/",
+      "note": "LLM 与 Agent 经典技术综述。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国外个人作者",
+      "title": "Lil’Log 文章列表",
+      "url": "https://lilianweng.github.io/posts/",
+      "note": "按文章浏览综述与技术主题。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国外个人作者",
+      "title": "Sebastian Raschka：Blog and Notes",
+      "url": "https://sebastianraschka.com/blog/",
+      "note": "模型架构、训练与推理。",
+      "kind": "index"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国外个人作者",
+      "title": "拆解 Coding Agent 组成",
+      "url": "https://magazine.sebastianraschka.com/p/components-of-a-coding-agent/",
+      "note": "Coding Agent 组件介绍。",
+      "kind": "article"
+    },
+    {
+      "section": "大模型与 Agent",
+      "group": "国外个人作者",
+      "title": "Armin Ronacher 个人博客",
+      "url": "https://lucumr.pocoo.org/",
+      "note": "开发工具、Coding Agent 和软件设计。",
+      "kind": "index"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国内",
+      "title": "雷帅：风控策略模型",
+      "url": "https://www.woshipm.com/pd/5701921.html",
+      "note": "准入、名单、多头规则、执行顺序和阈值监控。",
+      "kind": "article"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国内",
+      "title": "「算法进阶」风控建模全流程",
+      "url": "https://github.com/aialgorithm/Blog/issues/44",
+      "note": "A 卡、样本、表现期和特征等基础概念。",
+      "kind": "article"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国内",
+      "title": "「算法进阶」信贷反欺诈全流程",
+      "url": "https://github.com/aialgorithm/Blog/issues/9",
+      "note": "信贷反欺诈流程与业务术语。",
+      "kind": "article"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国内",
+      "title": "美团 Zeus 风控规则引擎",
+      "url": "https://tech.meituan.com/2020/05/14/Meituan-Security-Zeus.html",
+      "note": "欺诈识别、信用评估、额度与定价。",
+      "kind": "article"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国内",
+      "title": "字节跳动技术团队",
+      "url": "https://developer.volcengine.com/",
+      "note": "行为特征与反作弊技术文章。",
+      "kind": "index"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国内",
+      "title": "字节跳动：行为序列模型在抖音风控中的应用",
+      "url": "https://developer.volcengine.com/articles/7599493538259566630",
+      "note": "内容与账号风险中的行为特征建模。",
+      "kind": "article"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国外",
+      "title": "Francisco Javier Arceo 个人博客",
+      "url": "https://franciscojavierarceo.dev/",
+      "note": "银行信贷和欺诈建模。",
+      "kind": "index"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国外",
+      "title": "How to Build a Credit Risk Model",
+      "url": "https://franciscojavierarceo.dev/post/how-to-build-a-credit-risk-model",
+      "note": "违约标签、数据时间点、模型评估和数据泄漏。",
+      "kind": "article"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国外",
+      "title": "ListenData",
+      "url": "https://www.listendata.com/",
+      "note": "信用评分、WOE/IV、Vintage 和 Roll Rate 等主题。",
+      "kind": "index"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国外",
+      "title": "信用风险建模总览",
+      "url": "https://www.listendata.com/2019/08/credit-risk-modelling.html",
+      "note": "信用风险建模入门。",
+      "kind": "article"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国外",
+      "title": "Frank on Fraud",
+      "url": "https://frankonfraud.com/",
+      "note": "银行、贷款和支付欺诈案例。",
+      "kind": "index"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国外",
+      "title": "Max Halford 个人博客",
+      "url": "https://maxhalford.github.io/blog/",
+      "note": "在线机器学习与实时模型实践。",
+      "kind": "index"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国外",
+      "title": "延迟标签下如何评估在线模型",
+      "url": "https://maxhalford.github.io/blog/online-learning-evaluation/",
+      "note": "在线模型评估，对交易反欺诈有参考价值。",
+      "kind": "article"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国外",
+      "title": "Grab Tech",
+      "url": "https://engineering.grab.com/",
+      "note": "风控决策平台、特征、规则回测和数据可观测性。",
+      "kind": "index"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国外",
+      "title": "Griffin 反欺诈规则引擎",
+      "url": "https://engineering.grab.com/griffin",
+      "note": "反欺诈规则平台实践。",
+      "kind": "article"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国外",
+      "title": "Automatic Rule Backtesting",
+      "url": "https://engineering.grab.com/automatic-rule-backtesting",
+      "note": "规则回测实践。",
+      "kind": "article"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国外",
+      "title": "Monzo Blog",
+      "url": "https://monzo.com/blog/",
+      "note": "银行支付反欺诈。",
+      "kind": "index"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国外",
+      "title": "Building a Reactive Fraud Prevention Platform",
+      "url": "https://monzo.com/blog/build-a-reactive-fraud-prevention-platform",
+      "note": "实时与批量特征组合的反欺诈平台。",
+      "kind": "article"
+    },
+    {
+      "section": "信贷风控与反欺诈",
+      "group": "国外",
+      "title": "Stripe Radar 的实现",
+      "url": "https://stripe.dev/blog/how-we-built-it-stripe-radar",
+      "note": "支付风控系统实践。",
+      "kind": "article"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "个人作者",
+      "title": "Rob Carver：This Blog is Systematic",
+      "url": "https://qoppac.blogspot.com/p/systematic-trading-start-here.html",
+      "note": "系统化交易、组合、仓位和交易成本。",
+      "kind": "article"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "个人作者",
+      "title": "Ernie Chan：Quantitative Trading",
+      "url": "https://epchan.blogspot.com/",
+      "note": "量化策略研究、机器学习与过拟合问题。",
+      "kind": "index"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "个人作者",
+      "title": "Mark Best：Quantitative Trading",
+      "url": "https://markrbest.github.io/",
+      "note": "行情吞吐、OMS、持仓状态和交易前风控。",
+      "kind": "index"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "个人作者",
+      "title": "Positions and Orders",
+      "url": "https://markrbest.github.io/positions-and-orders/",
+      "note": "成交与持仓更新乱序可能造成的问题。",
+      "kind": "article"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "个人作者",
+      "title": "宋伟力：量化研究与实盘记录",
+      "url": "https://weilisong.com/",
+      "note": "A 股研究、数据、因子、组合和交易链路。",
+      "kind": "index"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "机构与平台",
+      "title": "BigQuant 知识库",
+      "url": "https://bigquant.com/wiki/",
+      "note": "量化平台教程。",
+      "kind": "index"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "机构与平台",
+      "title": "量化回测指南",
+      "url": "https://bigquant.com/wiki/doc/Z0tjAS5sWx",
+      "note": "回测、交易成本和未来数据泄漏。",
+      "kind": "article"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "机构与平台",
+      "title": "米筐 Ricequant 文档",
+      "url": "https://www.ricequant.com/doc/",
+      "note": "回测引擎、因子工具和历史价格处理。",
+      "kind": "index"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "机构与平台",
+      "title": "Ricequant 回测文档",
+      "url": "https://www.ricequant.com/doc/quant/backtest.html",
+      "note": "动态复权与避免未来数据。",
+      "kind": "article"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "机构与平台",
+      "title": "Jane Street Archive",
+      "url": "https://blog.janestreet.com/archive/",
+      "note": "交易系统工程、实时特征与性能。",
+      "kind": "index"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "机构与平台",
+      "title": "Flex Model：事件驱动特征系统",
+      "url": "https://blog.janestreet.com/flex-model-an-event-driven-feature-engineering-system/",
+      "note": "事件驱动特征工程。",
+      "kind": "article"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "机构与平台",
+      "title": "Two Sigma Insights",
+      "url": "https://www.twosigma.com/insights/",
+      "note": "量化研究与数据工程。",
+      "kind": "index"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "机构与平台",
+      "title": "用机器学习划分市场状态",
+      "url": "https://www.twosigma.com/articles/a-machine-learning-approach-to-regime-modeling/",
+      "note": "市场状态建模。",
+      "kind": "article"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "机构与平台",
+      "title": "Treating Data as Code",
+      "url": "https://www.twosigma.com/articles/treating-data-as-code-at-two-sigma/",
+      "note": "数据工程与代码化管理。",
+      "kind": "article"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "机构与平台",
+      "title": "AQR Research",
+      "url": "https://www.aqr.com/Insights/Research/",
+      "note": "因子投资与组合构建研究。",
+      "kind": "index"
+    },
+    {
+      "section": "量化研究与交易",
+      "group": "机构与平台",
+      "title": "Portfolio Construction Matters",
+      "url": "https://www.aqr.com/Insights/Research/Working-Paper/Portfolio-Construction-Matters-A-Simple-Example-Using-Value-and-Momentum-Themes",
+      "note": "价值与动量主题的组合构建。",
+      "kind": "article"
+    },
+    {
+      "section": "支付、账务与金融系统",
+      "title": "Patrick McKenzie：Bits about Money",
+      "url": "https://www.bitsaboutmoney.com/",
+      "note": "支付网络、银行、欺诈和对账机制。",
+      "kind": "index"
+    },
+    {
+      "section": "支付、账务与金融系统",
+      "title": "支付欺诈的供应链",
+      "url": "https://www.bitsaboutmoney.com/archive/the-fraud-supply-chain/",
+      "note": "从业务机制看支付欺诈。",
+      "kind": "article"
+    },
+    {
+      "section": "支付、账务与金融系统",
+      "title": "Brandur Leach",
+      "url": "https://brandur.org/",
+      "note": "后端系统与可靠性实践。",
+      "kind": "index"
+    },
+    {
+      "section": "支付、账务与金融系统",
+      "title": "用 Postgres 实现支付式幂等键",
+      "url": "https://brandur.org/idempotency-keys",
+      "note": "超时、重试、外部副作用和事务边界。",
+      "kind": "article"
+    },
+    {
+      "section": "支付、账务与金融系统",
+      "title": "郭宁：支付清结算系列",
+      "url": "https://ningg.top/fin-tech-01-clearing-and-settlement-sys/",
+      "note": "渠道对账、差错处理和结算流程。",
+      "kind": "article"
+    },
+    {
+      "section": "支付、账务与金融系统",
+      "title": "Patterns for Accounting",
+      "url": "https://martinfowler.com/eaaDev/AccountingNarrative.html",
+      "note": "账务分录与会计模型。",
+      "kind": "article"
+    },
+    {
+      "section": "支付、账务与金融系统",
+      "title": "LMAX Architecture",
+      "url": "https://martinfowler.com/articles/lmax.html",
+      "note": "单线程核心、事件日志和重放。",
+      "kind": "article"
+    },
+    {
+      "section": "支付、账务与金融系统",
+      "title": "京东科技技术博客",
+      "url": "https://www.cnblogs.com/jingdongkeji/",
+      "note": "清分、清算、结算平台实践。",
+      "kind": "index"
+    },
+    {
+      "section": "支付、账务与金融系统",
+      "title": "交易履约之结算平台实践",
+      "url": "https://www.cnblogs.com/jingdongkeji/p/17754088.html",
+      "note": "结算平台与分片任务。",
+      "kind": "article"
+    },
+    {
+      "section": "支付、账务与金融系统",
+      "title": "美团对账体系建设",
+      "url": "https://tech.meituan.com/2018/03/21/balance-accounts.html",
+      "note": "资金对账实践。",
+      "kind": "article"
+    },
+    {
+      "section": "支付、账务与金融系统",
+      "title": "Stripe Blog",
+      "url": "https://stripe.dev/blog/",
+      "note": "支付风控、资金流转和账本。",
+      "kind": "index"
+    },
+    {
+      "section": "支付、账务与金融系统",
+      "title": "Stripe Ledger 系统",
+      "url": "https://stripe.dev/blog/ledger-stripe-system-for-tracking-and-validating-money-movement",
+      "note": "资金流转追踪与校验。",
+      "kind": "article"
+    },
+    {
+      "section": "支付、账务与金融系统",
+      "title": "Block / Square Blog",
+      "url": "https://developer.squareup.com/blog/",
+      "note": "双分录、不可变流水和账户余额建模。",
+      "kind": "index"
+    },
+    {
+      "section": "支付、账务与金融系统",
+      "title": "Books：账务数据库",
+      "url": "https://developer.squareup.com/blog/books-an-immutable-double-entry-accounting-database-service/",
+      "note": "不可变双分录账务数据库。",
+      "kind": "article"
+    }
+  ]
+}
