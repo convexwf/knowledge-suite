@@ -1,0 +1,65 @@
+.page-toast {
+  --toast-success-surface: #edf2ff;
+  background: var(--bg-elevated);
+  border: 1px solid var(--text-faint);
+  border-radius: var(--radius-md);
+  bottom: calc(16px + env(safe-area-inset-bottom));
+  box-shadow: 0 4px 18px rgb(0 0 0 / 24%);
+  color: var(--text-strong);
+  font: 600 14px/1.5 var(--font-ui);
+  left: 50%;
+  max-width: min(560px, calc(100vw - 32px));
+  overflow-wrap: anywhere;
+  padding: 11px 16px;
+  pointer-events: none;
+  position: fixed;
+  text-align: center;
+  transform: translateX(-50%);
+  width: max-content;
+  z-index: 30;
+}
+
+:root[data-theme="dark"] .page-toast {
+  --toast-success-surface: #304364;
+  box-shadow: 0 6px 24px rgb(0 0 0 / 52%);
+}
+
+.page-toast[hidden] {
+  display: none;
+}
+
+.page-toast[data-tone="success"] {
+  background: var(--toast-success-surface);
+  border-color: var(--accent-primary);
+}
+
+.page-toast[data-tone="warning"] {
+  background: var(--bg-warning);
+  border-color: var(--accent-warm);
+}
+
+.page-toast[data-tone="danger"] {
+  background: var(--bg-danger);
+  border-color: var(--state-danger-fg);
+  color: var(--state-danger-fg);
+}
+
+.page-toast[data-action="true"] {
+  pointer-events: auto;
+}
+
+.page-toast[data-action] .page-toast-action {
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  margin-inline-start: 10px;
+  min-height: 0;
+  padding: 2px 8px;
+}
+
+.page-toast[data-action] .page-toast-action:is(:hover, :focus-visible) {
+  text-decoration: underline;
+}

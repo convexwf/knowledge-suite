@@ -57,6 +57,7 @@ const defaultPanelTabSelect = mustGet<HTMLSelectElement>("default-panel-tab");
 const themeModeSelect = mustGet<HTMLSelectElement>("theme-mode");
 const annotatorNameInput = mustGet<HTMLInputElement>("annotator-name");
 const annotatorColorInput = mustGet<HTMLInputElement>("annotator-color");
+const translationTargetLangSelect = mustGet<HTMLSelectElement>("translation-target-lang");
 const openItemsButton = mustGet<HTMLButtonElement>("open-items");
 const testButton = mustGet<HTMLButtonElement>("test-connection");
 const resetButton = mustGet<HTMLButtonElement>("reset-settings");
@@ -145,7 +146,8 @@ async function saveCurrentSettings(): Promise<void> {
     savedListLimit: draft.savedListLimit,
     defaultPanelTab: draft.defaultPanelTab,
     annotatorName: draft.annotatorName,
-    annotatorColor: draft.annotatorColor
+    annotatorColor: draft.annotatorColor,
+    translationTargetLang: draft.translationTargetLang
   });
   settings = await getSettings();
   renderSettings(settings);
@@ -277,6 +279,7 @@ function renderSettings(value: ExtensionSettings): void {
   defaultPanelTabSelect.value = value.defaultPanelTab;
   annotatorNameInput.value = value.annotatorName;
   annotatorColorInput.value = value.annotatorColor;
+  translationTargetLangSelect.value = value.translationTargetLang;
   setStatus("Ready", JSON.stringify(sanitizeSettingsForDiagnostics(value), null, 2));
 }
 
@@ -292,7 +295,8 @@ function readSettingsFromForm(): ExtensionSettings {
     savedListLimit: clampNumber(savedListLimitInput.value, DEFAULT_SETTINGS.savedListLimit, 10, 200),
     defaultPanelTab: asPanelView(defaultPanelTabSelect.value),
     annotatorName: annotatorNameInput.value.trim() || DEFAULT_SETTINGS.annotatorName,
-    annotatorColor: annotatorColorInput.value
+    annotatorColor: annotatorColorInput.value,
+    translationTargetLang: translationTargetLangSelect.value || DEFAULT_SETTINGS.translationTargetLang
   };
 }
 

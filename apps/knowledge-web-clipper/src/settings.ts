@@ -35,7 +35,8 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   defaultPanelTab: "preview",
   themeMode: "system",
   annotatorName: "convexwf",
-  annotatorColor: "#fff2a8"
+  annotatorColor: "#fff2a8",
+  translationTargetLang: "zh-CN"
 };
 
 export async function getSettings(): Promise<ExtensionSettings> {
@@ -61,7 +62,8 @@ export async function resetSettings(): Promise<ExtensionSettings> {
     defaultPanelTab: DEFAULT_SETTINGS.defaultPanelTab,
     themeMode: DEFAULT_SETTINGS.themeMode,
     annotatorName: DEFAULT_SETTINGS.annotatorName,
-    annotatorColor: DEFAULT_SETTINGS.annotatorColor
+    annotatorColor: DEFAULT_SETTINGS.annotatorColor,
+    translationTargetLang: DEFAULT_SETTINGS.translationTargetLang
   });
   return DEFAULT_SETTINGS;
 }
@@ -91,7 +93,8 @@ export function normalizeSettings(stored: Record<string, unknown> | null | undef
     defaultPanelTab: asPanelView(source.defaultPanelTab, DEFAULT_SETTINGS.defaultPanelTab),
     themeMode: normalizeThemeMode(source.themeMode),
     annotatorName: stringValue(source.annotatorName) ?? DEFAULT_SETTINGS.annotatorName,
-    annotatorColor: normalizeHexColor(source.annotatorColor, DEFAULT_SETTINGS.annotatorColor)
+    annotatorColor: normalizeHexColor(source.annotatorColor, DEFAULT_SETTINGS.annotatorColor),
+    translationTargetLang: normalizeTranslationTargetLang(source.translationTargetLang)
   };
 }
 
@@ -103,6 +106,14 @@ function normalizeHexColor(value: unknown, fallback: string): string {
 
 export function normalizeThemeMode(value: unknown): ThemeMode {
   return value === "light" || value === "dark" ? value : "system";
+}
+
+const TRANSLATION_TARGET_LANGS = new Set(["zh-CN", "zh-TW", "ja", "en"]);
+
+function normalizeTranslationTargetLang(value: unknown): string {
+  return typeof value === "string" && TRANSLATION_TARGET_LANGS.has(value)
+    ? value
+    : DEFAULT_SETTINGS.translationTargetLang;
 }
 
 export async function getServerProfileState(): Promise<ServerProfileState> {

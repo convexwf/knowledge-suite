@@ -2,6 +2,31 @@ import { resolve } from "node:path";
 
 export type SearchMode = "off" | "fts" | "hybrid";
 export type EmbeddingProvider = "none" | "ollama";
+export type AiProviderName = "ollama" | "openai-compatible" | "anthropic";
+
+export interface ChatConfig {
+  enabled: boolean;
+  provider: AiProviderName;
+  baseUrl: string;
+  apiKey?: string;
+  model: string;
+  temperature: number;
+  timeoutMs: number;
+  concurrency: number;
+  allowRemote: boolean;
+}
+
+export interface TranslationConfig {
+  enabled: boolean;
+  targetLang: string;
+  model: string;
+  partChars: number;
+  maxPartSections: number;
+  minPartChars: number;
+  oversizeSplitFactor: number;
+  concurrency: number;
+  promptVersion: string;
+}
 
 export interface EmbeddingConfig {
   provider: EmbeddingProvider;
@@ -37,10 +62,13 @@ export interface ServerConfig {
   maxGithubAssetBytes?: number;
   search?: SearchMode;
   embeddings?: EmbeddingConfig;
+  chat?: ChatConfig;
+  translation?: TranslationConfig;
   sync?: SyncConfig;
 }
 
 export function loadConfig(): ServerConfig {
+  const chat = parseChatConfig();
   return {
     categories: parseCategories(process.env.KNOWLEDGE_CATEGORIES),
     host: process.env.KNOWLEDGE_HOST ?? "127.0.0.1",
@@ -58,6 +86,8 @@ export function loadConfig(): ServerConfig {
     maxGithubAssetBytes: Number(process.env.KNOWLEDGE_MAX_GITHUB_ASSET_BYTES ?? 20 * 1024 * 1024),
     search: parseSearchMode(process.env.KNOWLEDGE_SEARCH),
     embeddings: parseEmbeddingConfig(),
+    chat,
+    translation: parseTranslationConfig(chat),
     sync: parseSyncConfig()
   };
 }
@@ -93,6 +123,57 @@ function parseEmbeddingConfig(): EmbeddingConfig {
     batchSize: positiveInt(process.env.KNOWLEDGE_EMBEDDING_BATCH_SIZE, 16),
     timeoutMs: positiveInt(process.env.KNOWLEDGE_EMBEDDING_TIMEOUT_MS, 60000)
   };
+}
+
+function parseChatConfig(): ChatConfig {
+  const rawProvider = (process.env.KNOWLEDGE_AI_PROVIDER ?? "ollama").trim().toLowerCase();
+  if (rawProvider !== "ollama" && rawProvider !== "openai-compatible" && rawProvider !== "anthropic") {
+    throw new Error(`Unknown KNOWLEDGE_AI_PROVIDER '${rawProvider}'`);
+  }
+  const provider = rawProvider;
+  const defaultBaseUrl = provider === "anthropic"
+    ? "https://api.anthropic.com"
+    : provider === "openai-compatible"
+      ? ""
+      : "http://127.0.0.1:11434";
+  const baseUrl = process.env.KNOWLEDGE_AI_BASE_URL
+    ?? process.env.KNOWLEDGE_AI_OLLAMA_BASE_URL
+    ?? defaultBaseUrl;
+  const apiKey = process.env.KNOWLEDGE_AI_API_KEY
+    ?? process.env.KNOWLEDGE_AI_OLLAMA_API_KEY
+    ?? undefined;
+  return {
+    enabled: process.env.KNOWLEDGE_AI_ENABLED === "true",
+    provider,
+    baseUrl,
+    ...(apiKey ? { apiKey } : {}),
+    model: process.env.KNOWLEDGE_AI_MODEL
+      ?? process.env.KNOWLEDGE_AI_OLLAMA_MODEL
+      ?? "qwen2.5:7b",
+    temperature: positiveNumber(process.env.KNOWLEDGE_AI_TEMPERATURE, 0.2),
+    timeoutMs: positiveInt(process.env.KNOWLEDGE_AI_TIMEOUT_MS ?? process.env.KNOWLEDGE_AI_OLLAMA_TIMEOUT_MS, 120000),
+    concurrency: positiveInt(process.env.KNOWLEDGE_AI_CONCURRENCY, 1),
+    allowRemote: process.env.KNOWLEDGE_AI_ALLOW_REMOTE === "true"
+  };
+}
+
+function parseTranslationConfig(chat: ChatConfig): TranslationConfig {
+  return {
+    enabled: process.env.KNOWLEDGE_TRANSLATION_ENABLED !== "false",
+    targetLang: process.env.KNOWLEDGE_TRANSLATION_TARGET_LANG ?? "zh-CN",
+    model: process.env.KNOWLEDGE_TRANSLATION_MODEL || chat.model,
+    partChars: positiveInt(process.env.KNOWLEDGE_TRANSLATION_PART_CHARS, 2200),
+    maxPartSections: positiveInt(process.env.KNOWLEDGE_TRANSLATION_MAX_PART_SECTIONS, 8),
+    minPartChars: positiveInt(process.env.KNOWLEDGE_TRANSLATION_MIN_PART_CHARS, 300),
+    oversizeSplitFactor: positiveNumber(process.env.KNOWLEDGE_TRANSLATION_OVERSIZE_SPLIT_FACTOR, 1.8),
+    concurrency: positiveInt(process.env.KNOWLEDGE_TRANSLATION_CONCURRENCY, 1),
+    promptVersion: process.env.KNOWLEDGE_TRANSLATION_PROMPT_VERSION ?? "tr-v2"
+  };
+}
+
+function positiveNumber(value: string | undefined, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 function positiveInt(value: string | undefined, fallback: number): number {

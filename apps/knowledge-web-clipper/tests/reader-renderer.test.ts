@@ -1,6 +1,6 @@
 import { parseHTML } from "linkedom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { renderDocument } from "../src/reader-renderer.js";
+import { renderDocument, renderTranslationPart } from "../src/reader-renderer.js";
 import type { KnowledgeDocument } from "../src/types.js";
 
 function installDom(): void {
@@ -67,6 +67,65 @@ describe("section-first reader renderer", () => {
     expect(figureBlocks.filter((element) => element.tagName === "FIGURE")).toHaveLength(2);
     expect(figureBlocks.at(-1)?.tagName).toBe("P");
     expect(target.querySelector("p:last-child")?.hasAttribute("data-section-id")).toBe(false);
+    expect(target.querySelector("h2")?.getAttribute("data-section-index")).toBe("0");
+    expect(target.querySelector("[data-section-index='7']")?.textContent).toBe("No section identity");
+  });
+
+  it("renders read-only translation blocks without heading elements or raw HTML", () => {
+    const toggles: boolean[] = [];
+    const section = renderTranslationPart({
+      partId: "part-1",
+      partIndex: 2,
+      scopeSectionId: "heading-1",
+      startSectionId: "paragraph-1",
+      endSectionId: "paragraph-1",
+      startSectionIndex: 1,
+      endSectionIndex: 1,
+      sectionIds: ["paragraph-1"],
+      sourceHash: "hash",
+      sourceChars: 120,
+      status: "done",
+      origin: "ai",
+      content: {
+        v: 1,
+        blocks: [
+          { k: "h", lvl: 2, t: "标题译文" },
+          { k: "p", t: "段落译文 with `code` and <script>alert(1)</script>" },
+          { k: "ul", items: [{ t: "父项", items: ["子项"] }] },
+          { k: "table", rows: [["一", "二"], ["三", "四"]] },
+          { k: "cap", t: "图注译文" }
+        ]
+      },
+      error: null,
+      updatedAt: "2026-01-01T00:00:00.000Z"
+    }, "zh-CN", {
+      displayIndex: 1,
+      displayTotal: 2,
+      languageLabel: "中文",
+      onToggle: (collapsed) => toggles.push(collapsed)
+    });
+
+    expect(section.className).toBe("section-translation");
+    expect(section.lang).toBe("zh-CN");
+    expect(section.dataset.translationId).toBe("part-1");
+    expect(section.dataset.translationPart).toBe("2");
+    expect(section.dataset.anchorSectionId).toBe("paragraph-1");
+    expect(section.dataset.sectionId).toBe("heading-1");
+    expect(section.querySelector(".section-translation-label")?.textContent).toBe("中文翻译 · 1/2");
+    expect(section.querySelector("h1, h2, h3")).toBeNull();
+    expect(section.querySelector(".translation-heading")?.textContent).toBe("标题译文");
+    expect(section.querySelector("script")).toBeNull();
+    expect(section.textContent).toContain("<script>alert(1)</script>");
+    expect(section.querySelector("ul ul")?.textContent).toBe("子项");
+    expect(section.querySelectorAll("table tr")).toHaveLength(2);
+    expect(section.querySelector(".translation-caption")?.textContent).toBe("图注译文");
+
+    const toggle = section.querySelector<HTMLButtonElement>(".section-translation-toggle");
+    const click = document.createEvent("Event");
+    click.initEvent("click", true, false);
+    toggle?.dispatchEvent(click);
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(toggles).toEqual([true]);
   });
 
   it("resolves stored assets without changing the section binding", async () => {

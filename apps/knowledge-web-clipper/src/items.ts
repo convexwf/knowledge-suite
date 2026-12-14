@@ -1258,7 +1258,8 @@ function itemRow(item: KnowledgeItem, options?: { nested?: boolean; indexLabel?:
   readButton.disabled = item.state !== "parsed" || !item.activeDocId;
 
   const annotateButton = button("Annotations", "", () => {
-    void openKnowledgePage(`annotations.html?itemId=${encodeURIComponent(item.itemId)}`);
+    const params = new URLSearchParams({ itemId: item.itemId, category: activeCategoryFilter });
+    void openKnowledgePage(`annotations.html?${params}`);
   });
   annotateButton.classList.add("item-slot-button");
   annotateButton.disabled = !item.activeDocId;

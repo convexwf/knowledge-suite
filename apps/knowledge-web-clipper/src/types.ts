@@ -43,6 +43,7 @@ export interface ExtensionSettings {
   themeMode: ThemeMode;
   annotatorName: string;
   annotatorColor: string;
+  translationTargetLang: string;
 }
 
 export type ThemeMode = "system" | "light" | "dark";
@@ -631,49 +632,88 @@ export interface AnnotationItemListResult {
   items: AnnotationItemSummary[];
 }
 
-export interface TaskState {
+export interface TranslationContentBlock {
+  k: "h" | "p" | "bq" | "cap" | "ul" | "table";
+  lvl?: number;
+  t?: string;
+  items?: Array<string | { t: string; items?: string[] }>;
+  rows?: string[][];
+}
+
+export interface TranslationContent {
+  v: 1;
+  blocks: TranslationContentBlock[];
+}
+
+export type TranslationPartStatus = "pending" | "running" | "done" | "failed" | "stale";
+export type TranslationStatus = "planned" | "running" | "partial" | "done" | "failed" | "cancelled" | "stale";
+
+export interface TranslationBundlePart {
+  partId: string;
+  partIndex: number;
+  scopeSectionId: string | null;
+  startSectionId: string;
+  endSectionId: string;
+  startSectionIndex: number;
+  endSectionIndex: number;
+  sectionIds: string[];
+  sourceHash: string;
+  sourceChars: number;
+  status: TranslationPartStatus;
+  origin: "ai" | "human";
+  content: TranslationContent | null;
+  error: string | null;
+  updatedAt: string;
+}
+
+export interface TranslationBundleResponse {
+  schemaVersion: 1;
+  itemId: string | null;
+  docId: string;
+  targetLang: string;
+  translation: {
+    translationId: string;
+    status: TranslationStatus;
+    model: string;
+    promptVersion: string;
+    planHash: string;
+    unitCount: number;
+    completedCount: number;
+    failedCount: number;
+    updatedAt: string;
+  } | null;
+  parts: TranslationBundlePart[];
+  missingSectionIds: string[];
+  plan: {
+    unitCount: number;
+    stale: boolean;
+    reason: "no_document" | "already_target_language" | "ai_disabled" | null;
+  };
+}
+
+export interface TranslationCreateRequest {
+  target_lang?: string;
+  section_ids?: string[];
+  part_ids?: string[];
+  force?: boolean;
+  part_chars?: number;
+  translate_headings?: boolean;
+}
+
+export interface TranslationTaskState {
   task_id: string;
+  kind: "translation";
   doc_id: string;
-  status: "running" | "paused" | "cancelled" | "done";
+  target_lang: string;
+  status: "running" | "paused" | "cancelling" | "cancelled" | "done" | "partial" | "failed";
   total: number;
   skipped: number;
   completed: number;
   failed: number;
-  pending_section_ids: string[];
-  completed_section_ids: string[];
-  failed_section_ids: string[];
+  current_part_index: number | null;
   current_section_id: string | null;
-  current_heading_text: string | null;
-  replaced?: string;
-}
-
-export interface AIAnnotationGenerateRequest {
-  types?: string[];
-  section_ids?: string[];
-  force?: boolean;
-}
-
-export interface AIAnnotationResultItem {
-  type: string;
-  annotation_id?: string;
-  annotation_ids?: string[];
-  section_id: string;
-  heading_text?: string;
-  heading_level?: number;
-  content?: string;
-  labels?: string[];
-  text_refs?: string[];
-  validated?: number;
-  ai_model?: string;
-  hit_cache: boolean;
-  strategy: string;
-}
-
-export interface AIAnnotationGenerateResult {
-  doc_id: string;
-  generated: number;
-  skipped: number;
-  results: AIAnnotationResultItem[];
+  plan_hash: string;
+  replaced: string | null;
 }
 
 export interface KnowledgeItemStatusResult {
@@ -709,6 +749,19 @@ export interface HealthResult {
     fetchTimeoutMs: number;
     maxHtmlBytes: number;
     maxImportBytes?: number;
+  };
+  ai?: {
+    enabled: boolean;
+    provider: string;
+    model: string | null;
+    remote: boolean;
+  };
+  translation?: {
+    enabled: boolean;
+    defaultTargetLang: string;
+    model: string | null;
+    partChars?: number;
+    concurrency?: number;
   };
 }
 

@@ -7,13 +7,20 @@ import {
   annotationTextRef,
   annotationTodoDone
 } from "./annotation-utils.js";
+import { subscribeToChanges } from "./change-subscription.js";
+import { PageFeedback } from "./page-feedback.js";
+import { hasServerProfileChange } from "./server-profiles.js";
 import { getSettings } from "./settings.js";
+import { annotationSnapshot, overviewSnapshot } from "./sync-changes.js";
 import { openKnowledgePage } from "./tabs.js";
+import { bindThemeModePreference } from "./theme.js";
 import type { Annotation, AnnotationItemSummary, AnnotationType } from "./types.js";
 
 const settings = await getSettings();
-const client = createKnowledgeApiClient(settings);
+bindThemeModePreference(settings.themeMode);
 const query = new URLSearchParams(globalThis.location.search);
+const category = query.get("category") || "default";
+const client = createKnowledgeApiClient(settings, category);
 const initialItemId = query.get("itemId") || undefined;
 
 const backBtn = mustGet<HTMLButtonElement>("back-to-items");
@@ -21,32 +28,62 @@ const navList = mustGet<HTMLElement>("anno-nav-list");
 const detailEl = mustGet<HTMLElement>("anno-detail");
 const docCountEl = mustGet<HTMLElement>("anno-doc-count");
 const totalCountEl = mustGet<HTMLElement>("anno-total-count");
+const feedback = new PageFeedback(mustGet<HTMLElement>("annotations-toast"));
 
 let items: AnnotationItemSummary[] = [];
 let currentItemId: string | null = null;
 let currentAnnotations: Annotation[] = [];
 let currentFilter: AnnotationType | "all" = "all";
 
+let indexSequence = 0;
+let detailSequence = 0;
+let hasIndex = false;
+let hasDetail = false;
+let initialSelection = true;
+const page = new AbortController();
+
 backBtn.addEventListener("click", () => {
-  void openKnowledgePage("items.html");
+  void openKnowledgePage(category === "default" ? "items.html" : `items.html?category=${encodeURIComponent(category)}`);
 });
 
-await loadDocs();
+const unsubscribe = subscribeToChanges({ settings, category, refresh: { annotations: loadDocs } });
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !hasServerProfileChange(changes)) return;
+  page.abort();
+  unsubscribe();
+  globalThis.location.reload();
+});
+await loadDocs(null, page.signal).catch(error => {
+  if (!items.length && !page.signal.aborted) navList.textContent = error instanceof Error ? error.message : "Failed to load";
+});
 
-async function loadDocs(): Promise<void> {
-  try {
-    const result = await client.listAnnotationItems();
-    items = result.items;
-    renderNavStats();
-    renderNav();
-
-    if (initialItemId && items.some((item) => item.itemId === initialItemId)) {
-      void selectItem(initialItemId);
-    } else if (items.length > 0) {
-      void selectItem(items[0].itemId);
+async function loadDocs(docIds: ReadonlySet<string> | null, signal: AbortSignal): Promise<void> {
+  const sequence = ++indexSequence;
+  const result = await client.listAnnotationItems(signal);
+  if (signal.aborted || sequence !== indexSequence) return;
+  const previousItems = items;
+  const previousSelection = currentItemId;
+  items = result.items;
+  const selected = items.find(item => item.itemId === currentItemId);
+  renderNavStats();
+  if (!selected) {
+    const previous = currentAnnotations;
+    currentItemId = null;
+    currentAnnotations = [];
+    ++detailSequence;
+    if (initialSelection && items.length) {
+      initialSelection = false;
+      currentItemId = (items.find(item => item.itemId === initialItemId) ?? items[0]).itemId;
     }
-  } catch (error) {
-    navList.textContent = error instanceof Error ? error.message : "Failed to load";
+    renderDetail();
+    if (hasDetail) feedback.record(annotationSnapshot(previous), new Map());
+    hasDetail = false;
+  }
+  renderNav();
+  if (hasIndex) feedback.record(overviewSnapshot(previousItems, previousSelection), overviewSnapshot(items, previousSelection));
+  hasIndex = true;
+  if (currentItemId && (!selected || !docIds || docIds.has(selected.docId))) {
+    await loadDetail(currentItemId, signal);
   }
 }
 
@@ -70,15 +107,31 @@ function renderNav(): void {
 }
 
 async function selectItem(itemId: string): Promise<void> {
-  currentItemId = itemId;
-  renderNav();
-  try {
-    currentAnnotations = (await client.itemAnnotations(itemId)).annotations;
-  } catch {
+  if (itemId !== currentItemId) {
+    feedback.resetScope();
+    hasDetail = false;
+    currentItemId = itemId;
     currentAnnotations = [];
+    currentFilter = "all";
+    renderDetail();
+    renderNav();
   }
-  currentFilter = "all";
+  try {
+    await loadDetail(itemId, page.signal);
+  } catch (error) {
+    if (currentItemId === itemId && !page.signal.aborted) detailEl.textContent = String(error);
+  }
+}
+
+async function loadDetail(itemId: string, signal: AbortSignal): Promise<void> {
+  const sequence = ++detailSequence;
+  const result = await client.itemAnnotations(itemId, signal);
+  if (signal.aborted || sequence !== detailSequence || currentItemId !== itemId) return;
+  const previous = currentAnnotations;
+  currentAnnotations = result.annotations;
   renderDetail();
+  if (hasDetail) feedback.record(annotationSnapshot(previous), annotationSnapshot(currentAnnotations));
+  hasDetail = true;
 }
 
 function renderDetail(): void {
@@ -121,7 +174,8 @@ function setupDetailHandlers(): void {
   if (openReaderBtn && currentItemId) {
     const targetItemId = currentItemId;
     openReaderBtn.addEventListener("click", () => {
-      void openKnowledgePage(`reader.html?itemId=${encodeURIComponent(targetItemId)}`);
+      const params = new URLSearchParams({ itemId: targetItemId, category });
+      void openKnowledgePage(`reader.html?${params}`);
     });
   }
   const deleteAllBtn = detailEl.querySelector("#anno-delete-all") as HTMLButtonElement | null;
@@ -129,14 +183,10 @@ function setupDetailHandlers(): void {
     deleteAllBtn.addEventListener("click", async () => {
       if (!currentItemId) return;
       if (!confirm(`Delete all ${currentAnnotations.length} annotations for this document?`)) return;
+      const itemId = currentItemId;
       try {
-        await client.deleteAnnotationsForItem(currentItemId);
-        currentAnnotations = [];
-        const item = items.find((entry) => entry.itemId === currentItemId);
-        if (item) { item.count = 0; item.types = {}; }
-        renderNavStats();
-        renderNav();
-        renderDetail();
+        await feedback.localWrite(currentAnnotations.map(a => a.annotation_id), () => client.deleteAnnotationsForItem(itemId));
+        await loadDocs(null, page.signal);
       } catch (error) {
         alert(`Delete failed: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -159,7 +209,7 @@ function renderFilter(): void {
   const types: Array<AnnotationType | "all"> = ["all", "summary", "highlight", "note", "todo", "tag"];
   for (const type of types) {
     const count = counts.get(type) ?? 0;
-    if (count === 0 && type !== "all") continue;
+    if (count === 0 && type !== "all" && type !== currentFilter) continue;
     const btn = document.createElement("button");
     btn.className = "anno-filter-btn" + (currentFilter === type ? " active" : "");
     btn.textContent = `${type === "all" ? "All" : annotationKindLabel(type)} ${count}`;
@@ -246,18 +296,10 @@ function renderCard(anno: Annotation): HTMLElement {
   deleteBtn.addEventListener("click", async () => {
     if (!currentItemId) return;
     if (!confirm(`Delete this ${kind} annotation?`)) return;
+    const itemId = currentItemId;
     try {
-      await client.deleteItemAnnotation(currentItemId, anno.annotation_id);
-      currentAnnotations = currentAnnotations.filter((a) => a.annotation_id !== anno.annotation_id);
-      const item = items.find((entry) => entry.itemId === currentItemId);
-      if (item) {
-        item.count = Math.max(0, item.count - 1);
-        item.types[anno.type] = Math.max(0, (item.types[anno.type] ?? 1) - 1);
-      }
-      renderNavStats();
-      renderNav();
-      renderFilter();
-      renderList();
+      await feedback.localWrite([anno.annotation_id], () => client.deleteItemAnnotation(itemId, anno.annotation_id, anno.updated_at));
+      await loadDocs(new Set([anno.doc_id]), page.signal);
     } catch (error) {
       alert(`Delete failed: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -268,19 +310,18 @@ function renderCard(anno: Annotation): HTMLElement {
 
 async function toggleTodo(anno: Annotation, done: boolean): Promise<void> {
   if (anno.type !== "todo" || !currentItemId) return;
+  const itemId = currentItemId;
   const updated: Annotation = {
     ...anno,
     status: done ? "done" : "open",
     updated_at: new Date().toISOString()
   };
   try {
-    const result = await client.saveItemAnnotation(currentItemId, updated);
+    const result = await feedback.localWrite([updated], () => client.saveItemAnnotation(itemId, updated, anno.updated_at));
     if (!result.saved) throw new Error("The server rejected the update.");
-    currentAnnotations = currentAnnotations.map((item) =>
-      item.annotation_id === anno.annotation_id ? updated : item
-    );
-    renderFilter();
-    renderList();
+    if (currentItemId && anno.doc_id === items.find(item => item.itemId === currentItemId)?.docId) {
+      await loadDetail(currentItemId, page.signal);
+    }
   } catch (error) {
     alert(`Update failed: ${error instanceof Error ? error.message : String(error)}`);
     renderList();

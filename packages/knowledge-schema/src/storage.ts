@@ -21,6 +21,8 @@ export interface StoreMaintenanceScan {
     collectionItems: number;
     batchJobs: number;
     batchItems: number;
+    translations: number;
+    translationParts: number;
   };
   files: {
     rawdocs: number;

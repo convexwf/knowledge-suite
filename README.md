@@ -145,21 +145,33 @@ Open any saved document in the reader (`reader.html`) for a focused reading
 experience:
 
 - **Document outline** — navigate by heading structure in the left sidebar.
+- **Inline translation** — render translations written by an external agent
+  under the matching source sections; the reader itself has no translate button.
 - **Copy Markdown** — one-click copy of the full document.
 - **Reparse** — re-process the raw document with updated parser code.
 
-### AI Summary (experimental)
+### Reader Translation
 
-Generate section-level summaries using a local LLM. Requires
-[Ollama](https://ollama.com) with the `qwen2.5:7b` model.
+The Reader renders translations under the source blocks of a non-Chinese
+document. There is no translate button in the Reader: an external agent
+(Codex, Claude, or any MCP client) writes the translation through the MCP
+server, and the Reader picks it up on open. Translations are stored per
+category in the main SQLite database, survive restarts, and can be updated or
+deleted per section without touching the source document, annotations, search
+or Markdown export.
 
-```bash
-make setup-ai   # install + pull the model
-make dev-ai     # start server with AI enabled
-```
+The MCP tools are `list_knowledge_translations`, `get_knowledge_translation`,
+`get_knowledge_translation_source`, `save_knowledge_translation` and
+`delete_knowledge_translation`. `save_knowledge_translation` takes one or more
+contiguous source section IDs plus Markdown, so the agent can translate a
+whole document, resume a large one in chunks, or revise a single section. The
+source tool returns the section-serialized document, chunked by section
+boundary with context, when the document is too large for one response.
 
-In the reader, click **AI Summary**, select headings to summarize, and
-monitor progress. Summaries appear inline below each heading.
+Translation storage does not depend on the chat provider, so
+`KNOWLEDGE_AI_ENABLED` can stay `false`; `KNOWLEDGE_TRANSLATION_ENABLED`
+alone controls the translation routes. See
+[docs/reader-translation.zh-CN.md](docs/reader-translation.zh-CN.md).
 
 ### Search
 
@@ -215,15 +227,32 @@ Open the extension options page (`chrome://extensions` → **Details** →
 | `KNOWLEDGE_EMBEDDING_BASE_URL` | `http://127.0.0.1:11434` | Ollama base URL |
 | `KNOWLEDGE_EMBEDDING_MODEL` | `bge-m3` | Embedding model name |
 | `KNOWLEDGE_EMBEDDING_DIM` | `1024` | Expected vector dimension |
-| `KNOWLEDGE_EMBEDDING_BATCH_SIZE` | `16` | Texts per Ollama embed request |
-| `KNOWLEDGE_EMBEDDING_TIMEOUT_MS` | `60000` | Ollama embed timeout |
+| `KNOWLEDGE_EMBEDDING_BATCH_SIZE` | `16` | Texts per embed request |
+| `KNOWLEDGE_EMBEDDING_TIMEOUT_MS` | `60000` | Embedding request timeout |
 | `KNOWLEDGE_SYNC_SOURCE_URL` | unset | Remote Knowledge Suite base URL; enables one-way pull when set with a token |
 | `KNOWLEDGE_SYNC_SOURCE_TOKEN` | unset | Bearer token for the remote source; leave unset on the cloud source |
 | `KNOWLEDGE_SYNC_AT` | `19:00` | Daily local time for the scheduled pull |
 | `KNOWLEDGE_SYNC_TIMEOUT_MS` | `300000` | Per-request timeout for sync, including package downloads |
 | `TZ` | `Asia/Shanghai` | Container timezone used to interpret `KNOWLEDGE_SYNC_AT` |
-| `KNOWLEDGE_AI_ENABLED` | `false` | Enable AI summary endpoints |
-| `KNOWLEDGE_AI_OLLAMA_MODEL` | `qwen2.5:7b` | Ollama model name |
+| `KNOWLEDGE_AI_ENABLED` | `false` | Enable the local translation model provider |
+| `KNOWLEDGE_AI_PROVIDER` | `ollama` | `ollama`, `openai-compatible`, or `anthropic` |
+| `KNOWLEDGE_AI_BASE_URL` | `http://127.0.0.1:11434` | Chat provider base URL |
+| `KNOWLEDGE_AI_API_KEY` | unset | Provider API key; server-side only |
+| `KNOWLEDGE_AI_MODEL` | `qwen2.5:7b` | Default chat model |
+| `KNOWLEDGE_AI_TEMPERATURE` | `0.2` | Chat temperature |
+| `KNOWLEDGE_AI_TIMEOUT_MS` | `120000` | One model request timeout |
+| `KNOWLEDGE_AI_CONCURRENCY` | `1` | Global model-call concurrency |
+| `KNOWLEDGE_AI_ALLOW_REMOTE` | `false` | Required before sending text to a non-local provider |
+| `KNOWLEDGE_TRANSLATION_ENABLED` | `true` | Enable translation routes and MCP storage; independent of AI |
+| `KNOWLEDGE_TRANSLATION_TARGET_LANG` | `zh-CN` | Default target language |
+| `KNOWLEDGE_TRANSLATION_MODEL` | `KNOWLEDGE_AI_MODEL` | Legacy local-generation model override |
+| `KNOWLEDGE_TRANSLATION_PART_CHARS` | `2200` | Legacy local-generation part size |
+| `KNOWLEDGE_TRANSLATION_MAX_PART_SECTIONS` | `8` | Legacy local-generation section cap |
+| `KNOWLEDGE_TRANSLATION_MIN_PART_CHARS` | `300` | Legacy local-generation merge threshold |
+| `KNOWLEDGE_TRANSLATION_OVERSIZE_SPLIT_FACTOR` | `1.8` | Legacy local-generation split factor |
+| `KNOWLEDGE_TRANSLATION_CONCURRENCY` | `1` | Legacy local-generation concurrency |
+| `KNOWLEDGE_TRANSLATION_PROMPT_VERSION` | `tr-v2` | Legacy local-generation cache key |
+| `KNOWLEDGE_AI_OLLAMA_*` | unset | Legacy alias for the provider settings above |
 | `KNOWLEDGE_FETCH_TIMEOUT_MS` | `15000` | Server fetch timeout |
 | `KNOWLEDGE_MAX_HTML_BYTES` | `10485760` | Max HTML payload size |
 | `KNOWLEDGE_GITHUB_TOKEN` | unset | Optional runtime-injected GitHub token for private repository Markdown |

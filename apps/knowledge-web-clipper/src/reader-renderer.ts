@@ -1,4 +1,4 @@
-import { KnowledgeDocument } from "./types.js";
+import { KnowledgeDocument, TranslationBundlePart, TranslationContentBlock } from "./types.js";
 
 declare global {
   interface Window {
@@ -129,6 +129,7 @@ export async function renderDocument(
   let headingIndex = 1;
   for (const [sectionIndex, section] of documentModel.sections.entries()) {
     const blocks = await renderSection(section, context, assetQueue, () => headingIndex++);
+    if (assetQueues.get(target) !== assetQueue) return;
     if (!section.section_id) {
       context.onDiagnostic?.({ kind: "missing_section_id", sectionIndex, sectionType: section.type });
     }
@@ -139,10 +140,118 @@ export async function renderDocument(
       if (section.section_id) {
         block.dataset.sectionId = section.section_id;
       }
+      block.dataset.sectionIndex = String(sectionIndex);
       target.append(block);
     }
   }
   if (!assetQueue.supportsIntersectionObserver) await assetQueue.waitForIdle();
+}
+
+
+export interface TranslationRenderOptions {
+  displayIndex?: number;
+  displayTotal?: number;
+  languageLabel?: string;
+  collapsed?: boolean;
+  onToggle?: (collapsed: boolean) => void;
+}
+
+/** Renders a translation part as a read-only block layered after its source anchor. */
+export function renderTranslationPart(
+  part: TranslationBundlePart,
+  targetLang: string,
+  options: TranslationRenderOptions = {}
+): HTMLElement {
+  const section = document.createElement("section");
+  section.className = "section-translation";
+  section.lang = targetLang;
+  section.dataset.translationId = part.partId;
+  section.dataset.translationPart = String(part.partIndex);
+  section.dataset.anchorSectionId = part.endSectionId;
+  const progressAnchor = part.scopeSectionId || part.startSectionId;
+  if (progressAnchor) section.dataset.sectionId = progressAnchor;
+  if (options.collapsed) section.classList.add("is-collapsed");
+
+  const header = document.createElement("header");
+  header.className = "section-translation-header";
+  const label = document.createElement("span");
+  label.className = "section-translation-label";
+  const languageLabel = options.languageLabel || targetLang;
+  label.textContent = options.displayTotal && options.displayTotal > 1
+    ? `${languageLabel}翻译 · ${options.displayIndex ?? 1}/${options.displayTotal}`
+    : `${languageLabel}翻译`;
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "section-translation-toggle";
+  toggle.setAttribute("aria-expanded", String(!options.collapsed));
+  toggle.textContent = options.collapsed ? "展开" : "收起";
+
+  const body = document.createElement("div");
+  body.className = "section-translation-body";
+  body.id = `translation-body-${part.partId.replace(/[^A-Za-z0-9_-]/g, "")}`;
+  toggle.setAttribute("aria-controls", body.id);
+  toggle.addEventListener("click", () => {
+    const collapsed = section.classList.toggle("is-collapsed");
+    toggle.textContent = collapsed ? "展开" : "收起";
+    toggle.setAttribute("aria-expanded", String(!collapsed));
+    options.onToggle?.(collapsed);
+  });
+
+  header.append(label, toggle);
+  section.append(header, body);
+  if (part.content) {
+    for (const block of part.content.blocks) {
+      appendTranslationBlock(body, block);
+    }
+  }
+  return section;
+}
+
+function appendTranslationBlock(parent: HTMLElement, block: TranslationContentBlock): void {
+  switch (block.k) {
+    case "h": {
+      const paragraph = document.createElement("p");
+      paragraph.className = `translation-heading translation-heading-${Math.min(Math.max(block.lvl ?? 2, 1), 6)}`;
+      const strong = document.createElement("strong");
+      appendInline(strong, block.t ?? "");
+      paragraph.append(strong);
+      parent.append(paragraph);
+      return;
+    }
+    case "p":
+      parent.append(...paragraphNodes(block.t ?? ""));
+      return;
+    case "bq": {
+      const quote = document.createElement("blockquote");
+      quote.append(...paragraphNodes(block.t ?? ""));
+      parent.append(quote);
+      return;
+    }
+    case "cap": {
+      const caption = document.createElement("p");
+      caption.className = "translation-caption";
+      appendInline(caption, block.t ?? "");
+      parent.append(caption);
+      return;
+    }
+    case "ul": {
+      const items = (block.items ?? []).map((item) => typeof item === "string"
+        ? item
+        : { text: item.t, items: item.items });
+      if (items.length > 0) parent.append(buildSectionList(items));
+      return;
+    }
+    case "table": {
+      const rows = block.rows ?? [];
+      if (rows.length > 0) {
+        const scroller = document.createElement("div");
+        scroller.className = "translation-table-scroll";
+        scroller.append(tableNode(rows));
+        parent.append(scroller);
+      }
+      return;
+    }
+  }
 }
 
 function hasLeadingTitleHeading(documentModel: KnowledgeDocument): boolean {

@@ -1,15 +1,18 @@
-import type { ExtensionSettings, ReaderBootstrapResult, ReadingProgressSnapshot } from "./types.js";
+import type { ExtensionSettings, ReaderBootstrapResult, ReadingProgressSnapshot, TranslationBundleResponse } from "./types.js";
 
 const DATABASE_NAME = "knowledge-suite-reader-cache";
-const DATABASE_VERSION = 1;
+const DATABASE_VERSION = 2;
 const LIST_STORE = "lists";
 const ITEM_STORE = "items";
 const PROGRESS_STORE = "progress";
 const ASSET_STORE = "assets";
+const TRANSLATION_STORE = "translations";
 const MAX_LIST_SNAPSHOTS = 20;
 export const MAX_CACHED_READER_ITEMS = 10;
 const MAX_PROGRESS_SNAPSHOTS = 1000;
 const MAX_CACHED_ASSET_BYTES = 100 * 1024 * 1024;
+export const MAX_CACHED_TRANSLATIONS = 10;
+const MAX_CACHED_TRANSLATION_BYTES = 4 * 1024 * 1024;
 
 export interface CacheRecord<T> {
   key: string;
@@ -23,6 +26,16 @@ export interface CachedReaderItem {
   bootstrap: ReaderBootstrapResult;
   etag?: string;
   markdown?: string;
+  cachedAt: number;
+  lastAccessedAt: number;
+}
+
+export interface CachedTranslation {
+  key: string;
+  docId: string;
+  targetLang: string;
+  etag?: string;
+  bundle: TranslationBundleResponse;
   cachedAt: number;
   lastAccessedAt: number;
 }
@@ -58,6 +71,10 @@ export function getReaderProgressCacheKey(scope: string, itemId: string): string
   return `${scope}|progress|${itemId}`;
 }
 
+export function getReaderTranslationCacheKey(scope: string, itemId: string, targetLang: string): string {
+  return `${scope}|translation|${itemId}|${targetLang.toLowerCase()}`;
+}
+
 export async function getCachedList<T>(key: string): Promise<CacheRecord<T> | undefined> {
   return getAndTouch<CacheRecord<T>>(LIST_STORE, key);
 }
@@ -77,6 +94,33 @@ export async function getCachedReaderItem(key: string): Promise<CachedReaderItem
 
 export async function putCachedReaderItem(entry: CachedReaderItem): Promise<void> {
   await putLruRecord(ITEM_STORE, entry, MAX_CACHED_READER_ITEMS);
+}
+
+export async function deleteCachedReaderItem(key: string): Promise<void> {
+  try {
+    const db = await openDatabase();
+    const transaction = db.transaction(ITEM_STORE, "readwrite");
+    transaction.objectStore(ITEM_STORE).delete(key);
+    await new Promise<void>((resolve, reject) => {
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = transaction.onerror = () => reject(transaction.error);
+    });
+  } catch {
+    // The Reader can still discard the in-memory copy when storage is unavailable.
+  }
+}
+
+export async function getCachedTranslation(key: string): Promise<CachedTranslation | undefined> {
+  return getAndTouch<CachedTranslation>(TRANSLATION_STORE, key);
+}
+
+export async function putCachedTranslation(entry: CachedTranslation): Promise<void> {
+  try {
+    if (new Blob([JSON.stringify(entry.bundle)]).size > MAX_CACHED_TRANSLATION_BYTES) return;
+    await putLruRecord(TRANSLATION_STORE, entry, MAX_CACHED_TRANSLATIONS);
+  } catch {
+    // Translation caching is optional; the server stays the source of truth.
+  }
 }
 
 export async function getCachedProgress(key: string): Promise<CachedReadingProgress | undefined> {
@@ -224,7 +268,7 @@ function openDatabase(): Promise<IDBDatabase> {
     const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
     request.onupgradeneeded = () => {
       const database = request.result;
-      for (const storeName of [LIST_STORE, ITEM_STORE, PROGRESS_STORE, ASSET_STORE]) {
+      for (const storeName of [LIST_STORE, ITEM_STORE, PROGRESS_STORE, ASSET_STORE, TRANSLATION_STORE]) {
         if (!database.objectStoreNames.contains(storeName)) {
           database.createObjectStore(storeName, { keyPath: "key" });
         }

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KnowledgeDocument, RawDoc } from "@uknowledge/knowledge-schema";
 import { normalizeVector, type KnowledgeEmbedder } from "./embeddings/index.js";
-import { KnowledgeStore } from "./store.js";
+import { KnowledgeStore, type TranslationPartInput } from "./store.js";
 
 describe("KnowledgeStore", () => {
   let storeRoot: string;
@@ -191,7 +191,7 @@ describe("KnowledgeStore", () => {
 
     const outdated = new KnowledgeStore(storeRoot);
     await expect(outdated.list()).rejects.toThrow(
-      "Unsupported store schema version 13; expected 21"
+      "Unsupported store schema version 13; expected 22"
     );
     await outdated.close();
 
@@ -224,10 +224,131 @@ describe("KnowledgeStore", () => {
     try {
       const columns = check.prepare("PRAGMA table_info(annotations)").all() as Array<{ name: string }>;
       expect(columns.map((column) => column.name)).toContain("status");
-      expect((check.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(21);
+      const tables = check.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>;
+      expect(tables.map((table) => table.name)).toEqual(expect.arrayContaining(["translations", "translation_parts"]));
+      expect((check.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(22);
     } finally {
       check.close();
     }
+  });
+
+  it("migrates a v21 store by adding the translation tables", async () => {
+    const initial = new KnowledgeStore(storeRoot);
+    await initial.list();
+    await initial.close();
+
+    const database = new DatabaseSync(join(storeRoot, "index.sqlite3"));
+    database.exec("DROP TABLE translation_parts;");
+    database.exec("DROP TABLE translations;");
+    database.exec("PRAGMA user_version = 21;");
+    database.close();
+
+    const migrated = new KnowledgeStore(storeRoot);
+    await migrated.list();
+    await migrated.close();
+
+    const check = new DatabaseSync(join(storeRoot, "index.sqlite3"));
+    try {
+      const tables = check.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>;
+      expect(tables.map((table) => table.name)).toEqual(expect.arrayContaining(["translations", "translation_parts"]));
+      expect((check.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(22);
+    } finally {
+      check.close();
+    }
+  });
+
+  it("rejects stores newer than the current schema", async () => {
+    const initial = new KnowledgeStore(storeRoot);
+    await initial.list();
+    await initial.close();
+
+    const database = new DatabaseSync(join(storeRoot, "index.sqlite3"));
+    database.exec("PRAGMA user_version = 23;");
+    database.close();
+
+    const outdated = new KnowledgeStore(storeRoot);
+    await expect(outdated.list()).rejects.toThrow("Unsupported store schema version 23; expected 22");
+    await outdated.close();
+  });
+
+  it("persists translation plans, counts, stale migration, and human content", async () => {
+    const store = new KnowledgeStore(storeRoot);
+    await store.ensure();
+    const part: TranslationPartInput = {
+      partId: "tp-1",
+      translationId: "tr-1",
+      docId: "doc-1",
+      targetLang: "zh-cn",
+      partIndex: 0,
+      scopeSectionId: "s-h",
+      startSectionId: "s-p",
+      endSectionId: "s-p",
+      startSectionIndex: 1,
+      endSectionIndex: 1,
+      sectionIds: ["s-p"],
+      sourceHash: "hash-1",
+      sourceChars: 100,
+      sourceLang: "en",
+      content: { v: 1, blocks: [{ k: "p", t: "第一版" }] },
+      status: "done",
+      origin: "human"
+    };
+    await store.upsertTranslation({
+      translationId: "tr-1",
+      docId: "doc-1",
+      itemId: "item-1",
+      targetLang: "zh-cn",
+      sourceLang: "en",
+      model: "fake",
+      promptVersion: "tr-v2",
+      planHash: "plan-1",
+      unitCount: 1,
+      status: "done"
+    });
+    await store.replaceTranslationParts("tr-1", [part]);
+
+    const first = await store.loadTranslation("doc-1", "zh-cn");
+    expect(first).toMatchObject({ translation_id: "tr-1", target_lang: "zh-cn", status: "done" });
+    expect(await store.translationPartCounts("tr-1")).toMatchObject({ total: 1, done: 1, pending: 0 });
+
+    await store.replaceTranslationParts("tr-1", [{
+      ...part,
+      content: null,
+      status: "pending",
+      origin: "ai"
+    }]);
+    const preserved = await store.loadTranslationParts("doc-1", "zh-cn");
+    expect(preserved[0]).toMatchObject({ origin: "human", status: "done" });
+    expect(JSON.parse(preserved[0].content ?? "null")).toEqual({ v: 1, blocks: [{ k: "p", t: "第一版" }] });
+
+    expect(await store.migrateTranslations("doc-1", "doc-2")).toBe(1);
+    const migrated = await store.loadTranslation("doc-2", "zh-cn");
+    expect(migrated).toMatchObject({ doc_id: "doc-2", status: "stale" });
+    expect((await store.loadTranslationParts("doc-2", "zh-cn"))[0].status).toBe("stale");
+
+    expect(await store.deleteTranslation("doc-2", "zh-cn")).toBe(true);
+    expect(await store.loadTranslation("doc-2", "zh-cn")).toBeUndefined();
+    await store.close();
+  });
+
+  it("clears translation rows with the rest of the store", async () => {
+    const store = new KnowledgeStore(storeRoot);
+    await store.ensure();
+    await store.upsertTranslation({
+      translationId: "tr-clear",
+      docId: "doc-clear",
+      itemId: "item-clear",
+      targetLang: "zh-cn",
+      sourceLang: "en",
+      model: "fake",
+      promptVersion: "tr-v2",
+      planHash: "plan",
+      unitCount: 0,
+      status: "planned"
+    });
+    await store.clearAllRows();
+    expect(await store.loadTranslation("doc-clear", "zh-cn")).toBeUndefined();
+    await store.close();
   });
 
   it("rejects an unsupported search shard schema instead of rebuilding it", async () => {
@@ -864,7 +985,9 @@ function expectStoreSchema(root: string): void {
       "epub_metadata",
       "item_aliases",
       "items",
-      "rawdocs"
+      "rawdocs",
+      "translation_parts",
+      "translations"
     ]);
 
     const columnsByTable = Object.fromEntries(
@@ -1017,7 +1140,7 @@ function expectStoreSchema(root: string): void {
     ]));
 
     const userVersion = database.prepare("PRAGMA user_version").get() as { user_version: number };
-    expect(userVersion.user_version).toBe(21);
+    expect(userVersion.user_version).toBe(22);
 
     for (const [table, columns] of Object.entries(columnsByTable)) {
       expect(columns.filter((column) => column.endsWith("_path") && column !== "heading_path"))

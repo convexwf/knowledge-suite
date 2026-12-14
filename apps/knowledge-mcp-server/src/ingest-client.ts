@@ -518,6 +518,105 @@ export async function deleteKnowledgeItem(params: {
   }));
 }
 
+export interface KnowledgeTranslationTarget {
+  itemId?: string;
+  docId?: string;
+  category?: string;
+}
+
+export interface KnowledgeTranslationSectionInput {
+  sectionIds: string[];
+  markdown: string;
+}
+
+function translationPath(target: KnowledgeTranslationTarget, suffix: string): string {
+  if (target.docId) {
+    return withQuery(`/api/documents/${encodeURIComponent(target.docId)}${suffix}`, {
+      category: target.category,
+      itemId: target.itemId,
+    });
+  }
+  if (!target.itemId) throw new Error("itemId or docId is required");
+  return withQuery(`/api/items/${encodeURIComponent(target.itemId)}${suffix}`, {
+    category: target.category,
+  });
+}
+
+export async function listKnowledgeTranslations(
+  params: KnowledgeTranslationTarget,
+): Promise<unknown> {
+  return getJson(translationPath(params, "/translations/summary"));
+}
+
+export async function getKnowledgeTranslation(
+  params: KnowledgeTranslationTarget & { targetLang?: string },
+): Promise<unknown> {
+  return getJson(withQuery(
+    translationPath(params, "/translations"),
+    { target_lang: params.targetLang ?? "zh-CN" },
+  ));
+}
+
+export async function getKnowledgeTranslationSource(
+  params: KnowledgeTranslationTarget & {
+    targetLang?: string;
+    maxChars?: number;
+    cursor?: number;
+    sectionIds?: string[];
+    contextChars?: number;
+  },
+): Promise<unknown> {
+  return getJson(withQuery(
+    translationPath(params, "/translation-source"),
+    {
+      target_lang: params.targetLang ?? "zh-CN",
+      max_chars: params.maxChars,
+      cursor: params.cursor,
+      context_chars: params.contextChars,
+      section_ids: params.sectionIds?.length ? params.sectionIds.join(",") : undefined,
+    },
+  ));
+}
+
+export async function saveKnowledgeTranslation(
+  params: KnowledgeTranslationTarget & {
+    targetLang?: string;
+    sections: KnowledgeTranslationSectionInput[];
+    replace?: boolean;
+    model?: string;
+  },
+): Promise<unknown> {
+  if (!Array.isArray(params.sections) || params.sections.length === 0) {
+    throw new Error("sections must contain at least one translation unit");
+  }
+  return putJson(translationPath(params, "/translations/units"), {
+    target_lang: params.targetLang ?? "zh-CN",
+    units: params.sections.map((section) => ({
+      section_ids: section.sectionIds,
+      markdown: section.markdown,
+    })),
+    replace: params.replace ?? false,
+    model: params.model,
+  });
+}
+
+export async function deleteKnowledgeTranslation(
+  params: KnowledgeTranslationTarget & {
+    targetLang?: string;
+    sectionIds?: string[];
+    partIds?: string[];
+  },
+): Promise<unknown> {
+  return deleteJson(withQuery(
+    translationPath(params, "/translations/units"),
+    {
+      target_lang: params.targetLang ?? "zh-CN",
+      section_ids: params.sectionIds?.length ? params.sectionIds.join(",") : undefined,
+      part_ids: params.partIds?.length ? params.partIds.join(",") : undefined,
+    },
+  ));
+}
+
 export async function getKnowledgeDocument(docId: string, category?: string): Promise<unknown> {
   return getJson<unknown>(withQuery(`/api/documents/${encodeURIComponent(docId)}`, { category }));
 }

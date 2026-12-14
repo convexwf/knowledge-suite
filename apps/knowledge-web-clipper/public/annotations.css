@@ -1,6 +1,7 @@
 @import url("./styles/tokens.css");
 @import url("./styles/base.css");
 @import url("./styles/components.css");
+@import url("./styles/toast.css");
 
 *,
 *::before,
@@ -25,7 +26,7 @@ body {
 }
 
 .anno-nav {
-  background: rgba(255, 255, 255, 0.94);
+  background: var(--bg-panel);
   border-right: 1px solid var(--border-subtle);
   box-shadow: 14px 0 30px rgba(15, 23, 42, 0.04);
   display: flex;
@@ -72,7 +73,7 @@ body {
 }
 
 .anno-nav-stat {
-  background: rgba(255, 255, 255, 0.92);
+  background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   display: grid;
@@ -105,7 +106,7 @@ body {
 }
 
 .anno-nav-item {
-  background: rgba(255, 255, 255, 0.88);
+  background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   cursor: pointer;
@@ -217,7 +218,7 @@ body {
 }
 
 .anno-detail-stat {
-  background: rgba(255, 255, 255, 0.94);
+  background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-soft);
@@ -266,7 +267,7 @@ body {
 .anno-filter-btn.active {
   background: var(--accent-primary);
   border-color: var(--accent-primary);
-  color: #f8fafc;
+  color: var(--bg-panel-strong);
 }
 
 .anno-toolbar-actions {
@@ -302,7 +303,7 @@ body {
 }
 
 .anno-card {
-  background: rgba(255, 255, 255, 0.96);
+  background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-soft);
@@ -312,7 +313,7 @@ body {
 }
 
 .anno-card.orphaned {
-  background: rgba(255, 248, 236, 0.96);
+  background: var(--bg-warning);
   border-color: rgba(197, 122, 31, 0.35);
 }
 
@@ -346,7 +347,7 @@ body {
 }
 
 .anno-card-body .text-ref {
-  background: rgba(255, 224, 102, 0.52);
+  background: var(--bg-warning);
   border-radius: 4px;
   padding: 1px 4px;
 }
@@ -395,7 +396,7 @@ body {
 }
 
 .anno-card-delete {
-  background: rgba(255, 255, 255, 0.94);
+  background: var(--bg-panel-strong);
   border-color: var(--border-subtle);
   color: var(--text-faint);
   min-height: 32px;

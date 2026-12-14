@@ -2307,6 +2307,200 @@ describe("knowledge ingest server", () => {
     await app.close();
   });
 
+  it("serves externally authored translations when AI is disabled", async () => {
+    const app = await buildServer({
+      host: "127.0.0.1",
+      port: 0,
+      token: "test-token",
+      storeRoot,
+      fetchTimeoutMs: 1000,
+      maxHtmlBytes: 1024 * 1024,
+      maxImportBytes: 1024 * 1024,
+      translation: {
+        enabled: true,
+        targetLang: "zh-CN",
+        model: "external",
+        partChars: 2_200,
+        maxPartSections: 8,
+        minPartChars: 300,
+        oversizeSplitFactor: 1.8,
+        concurrency: 1,
+        promptVersion: "external-v1"
+      }
+    });
+
+    const imported = await app.inject({
+      method: "POST",
+      url: "/api/import/structured",
+      headers: { authorization: "Bearer test-token" },
+      payload: {
+        provider: "catbus",
+        platform: "x",
+        itemId: "translation-1",
+        url: "https://x.com/a/status/translation-1",
+        title: "Agent memory",
+        language: "en",
+        markdown: [
+          "# Agent memory",
+          "",
+          "Long-term memory should be explicit and reviewed regularly. Keep notes small and searchable. ".repeat(3),
+          "",
+          "- Keep notes small",
+          "- Review them weekly"
+        ].join("\n")
+      }
+    });
+    expect(imported.statusCode).toBe(200);
+    const itemId = imported.json().knowledgeItem.itemId as string;
+    const docId = imported.json().knowledgeItem.activeDocId as string;
+    expect(docId).toBeTruthy();
+
+    const health = await app.inject({ method: "GET", url: "/api/health" });
+    expect(health.json()).toMatchObject({
+      ai: { enabled: false },
+      translation: { enabled: true, defaultTargetLang: "zh-CN", model: "external" }
+    });
+
+    const before = await app.inject({
+      method: "GET",
+      url: `/api/items/${encodeURIComponent(itemId)}/translations?target_lang=zh-CN`,
+      headers: { authorization: "Bearer test-token" }
+    });
+    expect(before.statusCode).toBe(200);
+    expect(before.json()).toMatchObject({
+      itemId,
+      docId,
+      targetLang: "zh-cn",
+      translation: null,
+      parts: []
+    });
+    expect(before.json().missingSectionIds.length).toBeGreaterThan(0);
+
+    const sourceResponse = await app.inject({
+      method: "GET",
+      url: `/api/documents/${encodeURIComponent(docId)}/translation-source?target_lang=zh-CN&max_chars=80000`,
+      headers: { authorization: "Bearer test-token" }
+    });
+    expect(sourceResponse.statusCode).toBe(200);
+    const source = sourceResponse.json();
+    expect(source).toMatchObject({ complete: true, nextCursor: null, docId });
+    expect(source.sections.length).toBeGreaterThan(1);
+    const sectionId = source.sections[0].sectionId as string;
+
+    const invalidSave = await app.inject({
+      method: "PUT",
+      url: `/api/items/${encodeURIComponent(itemId)}/translations/units`,
+      headers: { authorization: "Bearer test-token" },
+      payload: {
+        target_lang: "smoke-test",
+        units: [{ section_ids: [sectionId], markdown: "不应写入" }]
+      }
+    });
+    expect(invalidSave.statusCode).toBe(400);
+    expect(invalidSave.json()).toMatchObject({ error: "invalid_target_lang" });
+
+    const invalidDelete = await app.inject({
+      method: "DELETE",
+      url: `/api/items/${encodeURIComponent(itemId)}/translations/units?target_lang=smoke-test`,
+      headers: { authorization: "Bearer test-token" }
+    });
+    expect(invalidDelete.statusCode).toBe(400);
+    expect(invalidDelete.json()).toMatchObject({ error: "invalid_target_lang" });
+
+    const stillEmpty = await app.inject({
+      method: "GET",
+      url: `/api/items/${encodeURIComponent(itemId)}/translations?target_lang=zh-CN`,
+      headers: { authorization: "Bearer test-token" }
+    });
+    expect(stillEmpty.json()).toMatchObject({ translation: null, parts: [] });
+
+    const saved = await app.inject({
+      method: "PUT",
+      url: `/api/items/${encodeURIComponent(itemId)}/translations/units`,
+      headers: { authorization: "Bearer test-token" },
+      payload: {
+        target_lang: "zh-CN",
+        model: "codex",
+        units: [{ section_ids: [sectionId], markdown: "## 代理记忆" }]
+      }
+    });
+    expect(saved.statusCode).toBe(200);
+    const savedBundle = saved.json();
+    expect(savedBundle.translation).toMatchObject({ status: "partial", model: "codex", completedCount: 1 });
+    expect(savedBundle.parts[0]).toMatchObject({ status: "done", origin: "human", sourceChars: expect.any(Number) });
+    expect(savedBundle.parts[0].content.blocks[0]).toMatchObject({ k: "h", t: "代理记忆" });
+
+    const etag = saved.headers.etag;
+    expect(etag).toBeTruthy();
+    const cached = await app.inject({
+      method: "GET",
+      url: `/api/items/${encodeURIComponent(itemId)}/translations?target_lang=zh-CN`,
+      headers: { authorization: "Bearer test-token", "if-none-match": String(etag) }
+    });
+    expect(cached.statusCode).toBe(304);
+
+    const summary = await app.inject({
+      method: "GET",
+      url: `/api/items/${encodeURIComponent(itemId)}/translations/summary`,
+      headers: { authorization: "Bearer test-token" }
+    });
+    expect(summary.statusCode).toBe(200);
+    expect(summary.json().translations[0]).toMatchObject({ targetLang: "zh-cn", model: "codex", completedCount: 1 });
+
+    const updated = await app.inject({
+      method: "PUT",
+      url: `/api/items/${encodeURIComponent(itemId)}/translations/units`,
+      headers: { authorization: "Bearer test-token" },
+      payload: {
+        target_lang: "zh-CN",
+        units: [{ section_ids: [sectionId], markdown: "## 代理记忆（更新）" }]
+      }
+    });
+    expect(updated.statusCode).toBe(200);
+    expect(updated.json().parts[0].content.blocks[0]).toMatchObject({ k: "h", t: "代理记忆（更新）" });
+
+    const partialSource = await app.inject({
+      method: "GET",
+      url: `/api/documents/${encodeURIComponent(docId)}/translation-source?target_lang=zh-CN&section_ids=${encodeURIComponent(sectionId)}`,
+      headers: { authorization: "Bearer test-token" }
+    });
+    expect(partialSource.statusCode).toBe(200);
+    expect(partialSource.json().sections).toHaveLength(1);
+
+    const deletedUnit = await app.inject({
+      method: "DELETE",
+      url: `/api/items/${encodeURIComponent(itemId)}/translations/units?target_lang=zh-CN&section_ids=${encodeURIComponent(sectionId)}`,
+      headers: { authorization: "Bearer test-token" }
+    });
+    expect(deletedUnit.statusCode).toBe(200);
+    expect(deletedUnit.json()).toMatchObject({ deleted: 1, translation: { translation: null, parts: [] } });
+
+    await app.close();
+  });
+
+  it("does not register translation routes when translation storage is disabled", async () => {
+    const app = await buildServer({
+      host: "127.0.0.1",
+      port: 0,
+      token: "test-token",
+      storeRoot,
+      fetchTimeoutMs: 1000,
+      maxHtmlBytes: 1024 * 1024
+    });
+    const response = await app.inject({
+      method: "GET",
+      url: "/api/items/missing/translations",
+      headers: { authorization: "Bearer test-token" }
+    });
+    expect(response.statusCode).toBe(404);
+    const health = await app.inject({ method: "GET", url: "/api/health" });
+    expect(health.json()).toMatchObject({
+      ai: { enabled: false },
+      translation: { enabled: false }
+    });
+    await app.close();
+  });
+
   it("saves browser snapshots directly as collection members", async () => {
     const app = await buildServer({
       host: "127.0.0.1",

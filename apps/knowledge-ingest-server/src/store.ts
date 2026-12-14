@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { WriteQueue } from "./write-queue.js";
+import type { StoreChange } from "./change-events.js";
 import { DatabaseSync } from "node:sqlite";
 import { statSync } from "node:fs";
 import { copyFile, link, mkdir, readFile, readdir, rm, stat, unlink, writeFile } from "node:fs/promises";
@@ -31,6 +33,10 @@ import {
   StoreClearParsedResponse,
   StoreClearResponse,
   StoreMaintenanceScan,
+  TranslationContent,
+  TranslationContentSchema,
+  TranslationPartStatus,
+  TranslationStatus,
   urlHash
 } from "@uknowledge/knowledge-schema";
 import { buildChunks } from "./chunks.js";
@@ -283,6 +289,7 @@ interface SearchOptions {
 }
 
 export interface StoreOptions {
+  onChange?: (category: string, change: StoreChange) => void;
   search?: SearchMode;
   embedder?: KnowledgeEmbedder;
   categories?: string[];
@@ -317,8 +324,94 @@ interface CollectionItemDetail extends CollectionItem {
   language?: string;
 }
 
-const STORE_SCHEMA_VERSION = 21;
+export interface TranslationRecord {
+  translation_id: string;
+  doc_id: string;
+  item_id: string;
+  target_lang: string;
+  source_lang: string | null;
+  model: string;
+  prompt_version: string;
+  plan_hash: string;
+  plan_options_json: string;
+  unit_count: number;
+  status: TranslationStatus;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TranslationPartRecord {
+  part_id: string;
+  translation_id: string;
+  doc_id: string;
+  target_lang: string;
+  part_index: number;
+  scope_section_id: string | null;
+  start_section_id: string;
+  end_section_id: string;
+  start_section_index: number;
+  end_section_index: number;
+  section_ids_json: string;
+  source_hash: string;
+  source_chars: number;
+  source_lang: string | null;
+  content: string | null;
+  content_format: string;
+  status: TranslationPartStatus;
+  origin: "ai" | "human";
+  attempts: number;
+  error: string | null;
+  edited_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TranslationPartInput {
+  partId: string;
+  translationId: string;
+  docId: string;
+  targetLang: string;
+  partIndex: number;
+  scopeSectionId: string | null;
+  startSectionId: string;
+  endSectionId: string;
+  startSectionIndex: number;
+  endSectionIndex: number;
+  sectionIds: string[];
+  sourceHash: string;
+  sourceChars: number;
+  sourceLang: string | null;
+  content: TranslationContent | null;
+  status: TranslationPartStatus;
+  origin?: "ai" | "human";
+  attempts?: number;
+  error?: string | null;
+  editedAt?: string | null;
+}
+
+export interface TranslationUpsertInput {
+  translationId: string;
+  docId: string;
+  itemId: string;
+  targetLang: string;
+  sourceLang: string | null;
+  model: string;
+  promptVersion: string;
+  planHash: string;
+  planOptionsJson?: string;
+  unitCount: number;
+  status: TranslationStatus;
+  error?: string | null;
+}
+
+
+const STORE_SCHEMA_VERSION = 22;
 const LEGACY_ANNOTATION_CREATOR = { name: "convexwf", source: "legacy" as const, color: "#fff2a8" };
+
+export class AnnotationConflictError extends Error {
+  constructor() { super("This annotation was changed or deleted. Reopen it to review the latest version."); }
+}
 
 export class InvalidOutlineError extends Error {
   constructor(message: string) {
@@ -540,6 +633,15 @@ export class KnowledgeStore {
     return this.options.search ?? "fts";
   }
 
+  private publish(change: StoreChange): void {
+    this.options.onChange?.(this.options.databaseCategory ?? "default", change);
+  }
+
+  private invalidateDocument(docId: string | null): void {
+    this.publish({ topic: "annotations", docId });
+    this.publish({ topic: "translations", docId, targetLang: null });
+  }
+
   private get searchEnabled(): boolean {
     return this.searchMode !== "off";
   }
@@ -661,6 +763,9 @@ export class KnowledgeStore {
       CREATE INDEX IF NOT EXISTS idx_collection_memberships_member ON collection_memberships(member_item_id);
       CREATE INDEX IF NOT EXISTS idx_batch_items_job ON batch_items(job_id);
       CREATE INDEX IF NOT EXISTS idx_batch_items_state ON batch_items(state);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_translation_parts_unit ON translation_parts(translation_id, part_index);
+      CREATE INDEX IF NOT EXISTS idx_translation_parts_doc_lang_status ON translation_parts(doc_id, target_lang, status);
+      CREATE INDEX IF NOT EXISTS idx_translations_doc_lang ON translations(doc_id, target_lang);
     `);
   }
 
@@ -670,10 +775,25 @@ export class KnowledgeStore {
     const userVersion = this.database!.prepare("PRAGMA user_version").get() as { user_version: number } | undefined;
     const currentVersion = userVersion?.user_version ?? 0;
     if (currentVersion === STORE_SCHEMA_VERSION) return;
-    if (currentVersion === 20) {
+    if (currentVersion !== 0 && (currentVersion < 20 || currentVersion > STORE_SCHEMA_VERSION)) {
+      throw new Error(`Unsupported store schema version ${currentVersion}; expected ${STORE_SCHEMA_VERSION}`);
+    }
+
+    if (currentVersion !== 0) {
       this.database!.exec("BEGIN");
       try {
-        this.migrateStoreSchema20();
+        let version = currentVersion;
+        if (version === 20) {
+          this.migrateStoreSchema20();
+          version = 21;
+        }
+        if (version === 21) {
+          this.migrateStoreSchema21();
+          version = 22;
+        }
+        if (version !== STORE_SCHEMA_VERSION) {
+          throw new Error(`Unsupported store schema version ${currentVersion}; expected ${STORE_SCHEMA_VERSION}`);
+        }
         this.database!.exec(`PRAGMA user_version = ${STORE_SCHEMA_VERSION}`);
         this.database!.exec("COMMIT");
       } catch (error) {
@@ -681,9 +801,6 @@ export class KnowledgeStore {
         throw error;
       }
       return;
-    }
-    if (currentVersion !== 0) {
-      throw new Error(`Unsupported store schema version ${currentVersion}; expected ${STORE_SCHEMA_VERSION}`);
     }
 
     const existingTables = this.database!.prepare(
@@ -713,6 +830,66 @@ export class KnowledgeStore {
     if (!columns.some((column) => column.name === "status")) {
       this.database!.exec("ALTER TABLE annotations ADD COLUMN status TEXT");
     }
+  }
+
+  private migrateStoreSchema21(): void {
+    this.createTranslationTables();
+  }
+
+  private createTranslationTables(): void {
+    this.database!.exec(`
+      CREATE TABLE IF NOT EXISTS translations (
+        translation_id  TEXT PRIMARY KEY,
+        doc_id          TEXT NOT NULL,
+        item_id         TEXT NOT NULL,
+        target_lang     TEXT NOT NULL,
+        source_lang     TEXT,
+        model           TEXT NOT NULL,
+        prompt_version  TEXT NOT NULL,
+        plan_hash       TEXT NOT NULL,
+        plan_options_json TEXT NOT NULL DEFAULT '{}',
+        unit_count      INTEGER NOT NULL DEFAULT 0,
+        status          TEXT NOT NULL DEFAULT 'planned',
+        error           TEXT,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL,
+        UNIQUE(doc_id, target_lang)
+      );
+
+      CREATE TABLE IF NOT EXISTS translation_parts (
+        part_id             TEXT PRIMARY KEY,
+        translation_id      TEXT NOT NULL,
+        doc_id              TEXT NOT NULL,
+        target_lang         TEXT NOT NULL,
+        part_index          INTEGER NOT NULL,
+        scope_section_id    TEXT,
+        start_section_id    TEXT NOT NULL,
+        end_section_id      TEXT NOT NULL,
+        start_section_index INTEGER NOT NULL,
+        end_section_index   INTEGER NOT NULL,
+        section_ids_json    TEXT NOT NULL,
+        source_hash         TEXT NOT NULL,
+        source_chars        INTEGER NOT NULL,
+        source_lang         TEXT,
+        content             TEXT,
+        content_format      TEXT NOT NULL DEFAULT 'blocks-v1',
+        status              TEXT NOT NULL DEFAULT 'pending',
+        origin              TEXT NOT NULL DEFAULT 'ai',
+        attempts            INTEGER NOT NULL DEFAULT 0,
+        error               TEXT,
+        edited_at           TEXT,
+        created_at          TEXT NOT NULL,
+        updated_at          TEXT NOT NULL,
+        FOREIGN KEY(translation_id) REFERENCES translations(translation_id) ON DELETE CASCADE
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_translation_parts_unit
+        ON translation_parts(translation_id, part_index);
+      CREATE INDEX IF NOT EXISTS idx_translation_parts_doc_lang_status
+        ON translation_parts(doc_id, target_lang, status);
+      CREATE INDEX IF NOT EXISTS idx_translations_doc_lang
+        ON translations(doc_id, target_lang);
+    `);
   }
 
   private ensureRegisteredCategories(): void {
@@ -891,6 +1068,7 @@ export class KnowledgeStore {
         updated_at TEXT NOT NULL
       );
     `);
+    this.createTranslationTables();
   }
 
   // ── item CRUD ──────────────────────────────────────────────────────────
@@ -1140,6 +1318,7 @@ export class KnowledgeStore {
     this.database!.exec("BEGIN");
     try {
       this.database!.prepare("DELETE FROM annotations WHERE doc_id = ?").run(row.active_doc_id);
+      this.database!.prepare("DELETE FROM translations WHERE doc_id = ?").run(row.active_doc_id);
       this.database!.prepare("DELETE FROM documents WHERE doc_id = ?").run(row.active_doc_id);
       this.database!.prepare(
         "UPDATE items SET active_doc_id = NULL, state = 'captured', updated_at = ?, parsed_at = NULL WHERE item_id = ?"
@@ -1149,6 +1328,7 @@ export class KnowledgeStore {
       this.database!.exec("ROLLBACK");
       throw error;
     }
+    this.invalidateDocument(row.active_doc_id);
     await this.searchIndex!.deleteDocument(row.item_id, row.active_doc_id);
     return {
       itemId: row.item_id,
@@ -1177,6 +1357,7 @@ export class KnowledgeStore {
       this.database!.prepare("DELETE FROM collection_memberships WHERE member_item_id = ? OR collection_item_id = ?").run(row.item_id, row.item_id);
       if (row.active_doc_id) {
         this.database!.prepare("DELETE FROM annotations WHERE doc_id = ?").run(row.active_doc_id);
+        this.database!.prepare("DELETE FROM translations WHERE doc_id = ?").run(row.active_doc_id);
         this.database!.prepare("DELETE FROM documents WHERE doc_id = ?").run(row.active_doc_id);
       }
       if (row.active_capture_id) {
@@ -1189,6 +1370,7 @@ export class KnowledgeStore {
       throw error;
     }
     if (row.active_doc_id) {
+      this.invalidateDocument(row.active_doc_id);
       await this.searchIndex!.deleteDocument(row.item_id, row.active_doc_id);
     }
     return {
@@ -1456,7 +1638,7 @@ export class KnowledgeStore {
 
       // Cleanup replaced versions
       if (replacedDocId && replacedDocId !== docId) {
-        this.database!.prepare("DELETE FROM documents WHERE doc_id = ?").run(replacedDocId);
+        this.replaceActiveDocument(replacedDocId, docId);
       }
       if (replacedCaptureId && replacedCaptureId !== captureId) {
         this.database!.prepare("DELETE FROM rawdocs WHERE capture_id = ?").run(replacedCaptureId);
@@ -1468,7 +1650,7 @@ export class KnowledgeStore {
       throw error;
     }
 
-    await this.persistChunkReplacement(itemId, docId, chunksToIndex, replacedDocId ? [replacedDocId] : []);
+    await this.finishDocumentReplacement(itemId, docId, chunksToIndex, replacedDocId);
     await this.embedAndStore(this.embeddingInputs(chunksToIndex));
 
     if (replacedDocId && replacedDocId !== docId) {
@@ -1654,7 +1836,7 @@ export class KnowledgeStore {
 
       // Cleanup replaced versions
       if (replacedDocId) {
-        this.database!.prepare("DELETE FROM documents WHERE doc_id = ?").run(replacedDocId);
+        this.replaceActiveDocument(replacedDocId, docId);
       }
       if (replacedCaptureId) {
         this.database!.prepare("DELETE FROM rawdocs WHERE capture_id = ?").run(replacedCaptureId);
@@ -1670,7 +1852,7 @@ export class KnowledgeStore {
       throw error;
     }
 
-    await this.persistChunkReplacement(params.itemId, docId, chunksToIndex, replacedDocId ? [replacedDocId] : []);
+    await this.finishDocumentReplacement(params.itemId, docId, chunksToIndex, replacedDocId);
     await this.embedAndStore(this.embeddingInputs(chunksToIndex));
 
     // Remove files belonging to replaced versions, same as save().
@@ -1812,7 +1994,7 @@ export class KnowledgeStore {
 
       // Cleanup replaced doc version
       if (replacedDocId) {
-        this.database!.prepare("DELETE FROM documents WHERE doc_id = ?").run(replacedDocId);
+        this.replaceActiveDocument(replacedDocId, docId);
       }
 
       if (params.epubMetadata) {
@@ -1825,7 +2007,7 @@ export class KnowledgeStore {
       throw error;
     }
 
-    await this.persistChunkReplacement(params.itemId, docId, chunksToIndex, replacedDocId ? [replacedDocId] : []);
+    await this.finishDocumentReplacement(params.itemId, docId, chunksToIndex, replacedDocId);
     await this.embedAndStore(this.embeddingInputs(chunksToIndex));
 
     // Derive rawContentPath from existing file — raw content is never rewritten on reparse.
@@ -3590,13 +3772,317 @@ export class KnowledgeStore {
     }));
   }
 
-  private async persistChunkReplacement(
+  // Run inside the transaction that switches the item's active document.
+  private replaceActiveDocument(previous: string, next: string): void {
+    this.moveAnnotationRows(previous, next);
+    this.moveTranslationRows(previous, next);
+    this.database!.prepare("DELETE FROM documents WHERE doc_id = ?").run(previous);
+  }
+
+  private async finishDocumentReplacement(
     itemId: string,
     docId: string,
     chunks: SearchChunkRecord[],
-    replacedDocIds: string[]
+    replacedDocId?: string
   ): Promise<void> {
-    await this.searchIndex!.replaceDocument(itemId, docId, chunks, replacedDocIds);
+    if (replacedDocId) {
+      this.invalidateDocument(replacedDocId);
+      this.invalidateDocument(docId);
+    }
+    await this.searchIndex!.replaceDocument(itemId, docId, chunks, replacedDocId ? [replacedDocId] : []);
+  }
+
+  // ── translations ───────────────────────────────────────────────────────
+
+  async loadTranslation(docId: string, targetLang: string): Promise<TranslationRecord | undefined> {
+    await this.ensure();
+    return this.database!.prepare(
+      "SELECT * FROM translations WHERE doc_id = ? AND target_lang = ?"
+    ).get(docId, targetLang) as unknown as TranslationRecord | undefined;
+  }
+
+  async loadTranslationParts(docId: string, targetLang: string): Promise<TranslationPartRecord[]> {
+    await this.ensure();
+    return this.database!.prepare(
+      "SELECT * FROM translation_parts WHERE doc_id = ? AND target_lang = ? ORDER BY part_index ASC"
+    ).all(docId, targetLang) as unknown as TranslationPartRecord[];
+  }
+
+  async loadTranslationsForDoc(docId: string): Promise<TranslationRecord[]> {
+    await this.ensure();
+    return this.database!.prepare(
+      "SELECT * FROM translations WHERE doc_id = ? ORDER BY updated_at DESC"
+    ).all(docId) as unknown as TranslationRecord[];
+  }
+
+  async loadTranslationPart(partId: string): Promise<TranslationPartRecord | undefined> {
+    await this.ensure();
+    return this.database!.prepare(
+      "SELECT * FROM translation_parts WHERE part_id = ?"
+    ).get(partId) as unknown as TranslationPartRecord | undefined;
+  }
+
+  async upsertTranslation(input: TranslationUpsertInput): Promise<TranslationRecord> {
+    await this.ensure();
+    const now = new Date().toISOString();
+    return this.database!.prepare(`
+      INSERT INTO translations (
+        translation_id, doc_id, item_id, target_lang, source_lang, model, prompt_version,
+        plan_hash, plan_options_json, unit_count, status, error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(doc_id, target_lang) DO UPDATE SET
+        item_id = excluded.item_id,
+        source_lang = excluded.source_lang,
+        model = excluded.model,
+        prompt_version = excluded.prompt_version,
+        plan_hash = excluded.plan_hash,
+        plan_options_json = excluded.plan_options_json,
+        unit_count = excluded.unit_count,
+        status = excluded.status,
+        error = excluded.error,
+        updated_at = excluded.updated_at
+      RETURNING *
+    `).get(
+      input.translationId,
+      input.docId,
+      input.itemId,
+      input.targetLang,
+      input.sourceLang,
+      input.model,
+      input.promptVersion,
+      input.planHash,
+      input.planOptionsJson ?? "{}",
+      input.unitCount,
+      input.status,
+      input.error ?? null,
+      now,
+      now
+    ) as unknown as TranslationRecord;
+  }
+
+  async replaceTranslationParts(
+    translationId: string,
+    parts: TranslationPartInput[]
+  ): Promise<{ removed: number }> {
+    await this.ensure();
+    let removed = 0;
+    this.database!.exec("BEGIN");
+    try {
+      if (parts.length === 0) {
+        removed = this.database!.prepare(
+          "DELETE FROM translation_parts WHERE translation_id = ?"
+        ).run(translationId).changes as number;
+      } else {
+        const keep = parts.map((part) => part.partId);
+        const placeholders = keep.map(() => "?").join(", ");
+        removed = this.database!.prepare(
+          `DELETE FROM translation_parts WHERE translation_id = ? AND part_id NOT IN (${placeholders})`
+        ).run(translationId, ...keep).changes as number;
+      }
+      for (const part of parts) {
+        this.upsertTranslationPartWithinTransaction(part);
+      }
+      this.database!.exec("COMMIT");
+    } catch (error) {
+      this.database!.exec("ROLLBACK");
+      throw error;
+    }
+    return { removed };
+  }
+
+  async saveTranslationPart(part: TranslationPartInput): Promise<void> {
+    await this.ensure();
+    this.database!.exec("BEGIN");
+    try {
+      this.upsertTranslationPartWithinTransaction(part);
+      this.database!.exec("COMMIT");
+    } catch (error) {
+      this.database!.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  private upsertTranslationPartWithinTransaction(part: TranslationPartInput): void {
+    const now = new Date().toISOString();
+    const content = part.content == null ? null : JSON.stringify(part.content);
+    this.database!.prepare(`
+      INSERT INTO translation_parts (
+        part_id, translation_id, doc_id, target_lang, part_index, scope_section_id,
+        start_section_id, end_section_id, start_section_index, end_section_index,
+        section_ids_json, source_hash, source_chars, source_lang, content, content_format,
+        status, origin, attempts, error, edited_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'blocks-v1', ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(part_id) DO UPDATE SET
+        part_index = excluded.part_index,
+        scope_section_id = excluded.scope_section_id,
+        start_section_id = excluded.start_section_id,
+        end_section_id = excluded.end_section_id,
+        start_section_index = excluded.start_section_index,
+        end_section_index = excluded.end_section_index,
+        section_ids_json = excluded.section_ids_json,
+        source_hash = excluded.source_hash,
+        source_chars = excluded.source_chars,
+        source_lang = excluded.source_lang,
+        content = CASE
+          WHEN translation_parts.origin = 'human' AND translation_parts.content IS NOT NULL AND excluded.origin <> 'human'
+          THEN translation_parts.content ELSE excluded.content END,
+        status = CASE
+          WHEN translation_parts.origin = 'human' AND translation_parts.content IS NOT NULL AND excluded.origin <> 'human'
+          THEN translation_parts.status ELSE excluded.status END,
+        origin = CASE
+          WHEN translation_parts.origin = 'human' AND translation_parts.content IS NOT NULL AND excluded.origin <> 'human'
+          THEN translation_parts.origin ELSE excluded.origin END,
+        attempts = excluded.attempts,
+        error = excluded.error,
+        edited_at = excluded.edited_at,
+        updated_at = excluded.updated_at
+    `).run(
+      part.partId,
+      part.translationId,
+      part.docId,
+      part.targetLang,
+      part.partIndex,
+      part.scopeSectionId,
+      part.startSectionId,
+      part.endSectionId,
+      part.startSectionIndex,
+      part.endSectionIndex,
+      JSON.stringify(part.sectionIds),
+      part.sourceHash,
+      part.sourceChars,
+      part.sourceLang,
+      content,
+      part.status,
+      part.origin ?? "ai",
+      part.attempts ?? 0,
+      part.error ?? null,
+      part.editedAt ?? null,
+      now,
+      now
+    );
+  }
+
+  async translationPartCounts(translationId: string): Promise<{
+    total: number;
+    done: number;
+    failed: number;
+    pending: number;
+    running: number;
+    stale: number;
+  }> {
+    await this.ensure();
+    const row = this.database!.prepare(`
+      SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done,
+        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+        SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+        SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running,
+        SUM(CASE WHEN status = 'stale' THEN 1 ELSE 0 END) AS stale
+      FROM translation_parts WHERE translation_id = ?
+    `).get(translationId) as {
+      total: number;
+      done: number | null;
+      failed: number | null;
+      pending: number | null;
+      running: number | null;
+      stale: number | null;
+    } | undefined;
+    return {
+      total: row?.total ?? 0,
+      done: row?.done ?? 0,
+      failed: row?.failed ?? 0,
+      pending: row?.pending ?? 0,
+      running: row?.running ?? 0,
+      stale: row?.stale ?? 0
+    };
+  }
+
+  async updateTranslationAggregate(    translationId: string,
+    patch: {
+      status?: TranslationStatus;
+      error?: string | null;
+      planHash?: string;
+      planOptionsJson?: string;
+      unitCount?: number;
+      model?: string;
+      promptVersion?: string;
+      sourceLang?: string | null;
+    } = {}
+  ): Promise<void> {
+    await this.ensure();
+    const assignments: string[] = ["updated_at = ?"];
+    const values: Array<string | number | null> = [new Date().toISOString()];
+    if (patch.status !== undefined) { assignments.push("status = ?"); values.push(patch.status); }
+    if (patch.error !== undefined) { assignments.push("error = ?"); values.push(patch.error); }
+    if (patch.planHash !== undefined) { assignments.push("plan_hash = ?"); values.push(patch.planHash); }
+    if (patch.planOptionsJson !== undefined) { assignments.push("plan_options_json = ?"); values.push(patch.planOptionsJson); }
+    if (patch.unitCount !== undefined) { assignments.push("unit_count = ?"); values.push(patch.unitCount); }
+    if (patch.model !== undefined) { assignments.push("model = ?"); values.push(patch.model); }
+    if (patch.promptVersion !== undefined) { assignments.push("prompt_version = ?"); values.push(patch.promptVersion); }
+    if (patch.sourceLang !== undefined) { assignments.push("source_lang = ?"); values.push(patch.sourceLang); }
+    values.push(translationId);
+    this.database!.prepare(
+      `UPDATE translations SET ${assignments.join(", ")} WHERE translation_id = ?`
+    ).run(...values);
+  }
+
+  async deleteTranslation(docId: string, targetLang: string): Promise<boolean> {
+    await this.ensure();
+    const translation = await this.loadTranslation(docId, targetLang);
+    if (!translation) return false;
+    this.database!.exec("BEGIN");
+    try {
+      this.database!.prepare("DELETE FROM translation_parts WHERE translation_id = ?").run(translation.translation_id);
+      this.database!.prepare("DELETE FROM translations WHERE translation_id = ?").run(translation.translation_id);
+      this.database!.exec("COMMIT");
+    } catch (error) {
+      this.database!.exec("ROLLBACK");
+      throw error;
+    }
+    this.publish({ topic: "translations", docId, targetLang });
+    return true;
+  }
+
+  async deleteTranslationsForDoc(docId: string): Promise<void> {
+    await this.ensure();
+    const rows = this.database!.prepare(
+      "SELECT translation_id FROM translations WHERE doc_id = ?"
+    ).all(docId) as Array<{ translation_id: string }>;
+    for (const row of rows) {
+      this.database!.prepare("DELETE FROM translation_parts WHERE translation_id = ?").run(row.translation_id);
+    }
+    this.database!.prepare("DELETE FROM translations WHERE doc_id = ?").run(docId);
+  }
+
+  async migrateTranslations(oldDocId: string, newDocId: string): Promise<number> {
+    await this.ensure();
+    if (oldDocId === newDocId) return 0;
+    this.database!.exec("BEGIN");
+    let count: number;
+    try {
+      count = this.moveTranslationRows(oldDocId, newDocId);
+      this.database!.exec("COMMIT");
+    } catch (error) {
+      this.database!.exec("ROLLBACK");
+      throw error;
+    }
+    if (count) {
+      this.publish({ topic: "translations", docId: oldDocId, targetLang: null });
+      this.publish({ topic: "translations", docId: newDocId, targetLang: null });
+    }
+    return count;
+  }
+
+  private moveTranslationRows(oldDocId: string, newDocId: string): number {
+    const now = new Date().toISOString();
+    const { changes } = this.database!.prepare(
+      "UPDATE translations SET doc_id = ?, status = 'stale', updated_at = ? WHERE doc_id = ?"
+    ).run(newDocId, now, oldDocId);
+    this.database!.prepare(
+      "UPDATE translation_parts SET doc_id = ?, status = 'stale', updated_at = ? WHERE doc_id = ?"
+    ).run(newDocId, now, oldDocId);
+    return Number(changes);
   }
 
   // ── annotations ────────────────────────────────────────────────────────
@@ -3635,20 +4121,31 @@ export class KnowledgeStore {
     });
   }
 
-  async saveAnnotation(docId: string, annotation: Annotation): Promise<boolean> {
-    return this.persistAnnotation(docId, annotation, false);
+  private readonly annotationWrites = new WriteQueue();
+
+  private checkAnnotationVersion(docId: string, id: string, expected?: string): void {
+    if (expected === undefined) return;
+    const row = this.database!.prepare("SELECT updated_at FROM annotations WHERE doc_id = ? AND annotation_id = ?")
+      .get(docId, id) as { updated_at: string } | undefined;
+    if (!row || JSON.stringify(row.updated_at) !== expected) throw new AnnotationConflictError();
+  }
+
+  async saveAnnotation(docId: string, annotation: Annotation, ifMatch?: string): Promise<boolean> {
+    return this.annotationWrites.run(docId, () => this.persistAnnotation(docId, annotation, false, ifMatch));
   }
 
   async importAnnotation(docId: string, annotation: Annotation): Promise<boolean> {
-    return this.persistAnnotation(docId, annotation, true);
+    return this.annotationWrites.run(docId, () => this.persistAnnotation(docId, annotation, true));
   }
 
   private async persistAnnotation(
     docId: string,
     annotation: Annotation,
-    preserveTimestamps: boolean
+    preserveTimestamps: boolean,
+    ifMatch?: string
   ): Promise<boolean> {
     await this.ensure();
+    this.checkAnnotationVersion(docId, annotation.annotation_id, ifMatch);
     if (annotation.type === "highlight") {
       const duplicate = this.database!.prepare(`
         SELECT annotation_id FROM annotations
@@ -3674,7 +4171,10 @@ export class KnowledgeStore {
       ) as { annotation_id: string } | undefined;
       if (duplicate && duplicate.annotation_id !== annotation.annotation_id) return false;
     }
-    const now = new Date().toISOString();
+    const previous = this.database!.prepare("SELECT doc_id, updated_at FROM annotations WHERE annotation_id = ?")
+      .get(annotation.annotation_id) as { doc_id: string; updated_at: string } | undefined;
+    if (previous && previous.doc_id !== docId) return false;
+    const now = new Date(Math.max(Date.now(), (Date.parse(previous?.updated_at ?? "") || 0) + 1)).toISOString();
     const target = resolveInsideRoot(this.root, `annotations/${docId}.json`);
     await mkdir(dirname(target), { recursive: true });
     let file: AnnotationFile;
@@ -3709,7 +4209,6 @@ export class KnowledgeStore {
     }
     file.version++;
     file.updated_at = now;
-    await writeFile(target, JSON.stringify(file, null, 2), "utf-8");
 
     const dbAnnotation = {
       annotation_id: nextAnnotation.annotation_id,
@@ -3730,6 +4229,7 @@ export class KnowledgeStore {
       created_at: nextAnnotation.created_at,
       updated_at: nextAnnotation.updated_at
     };
+    this.checkAnnotationVersion(docId, annotation.annotation_id, ifMatch);
     this.database!.prepare(`
       INSERT INTO annotations (annotation_id, doc_id, section_id, type, text_ref, note, color, label, ai_model, summary_level, status, author_name, author_source, author_color, orphaned, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -3755,12 +4255,20 @@ export class KnowledgeStore {
       dbAnnotation.author_name, dbAnnotation.author_source, dbAnnotation.author_color,
       dbAnnotation.orphaned, dbAnnotation.created_at, dbAnnotation.updated_at
     );
+    this.publish({ topic: "annotations", docId });
+    await writeFile(target, JSON.stringify(file, null, 2), "utf-8");
     return true;
   }
 
-  async deleteAnnotation(docId: string, annotationId: string): Promise<void> {
+  async deleteAnnotation(docId: string, annotationId: string, ifMatch?: string): Promise<void> {
+    await this.annotationWrites.run(docId, () => this.deleteAnnotationRecord(docId, annotationId, ifMatch));
+  }
+
+  private async deleteAnnotationRecord(docId: string, annotationId: string, ifMatch?: string): Promise<void> {
     await this.ensure();
-    this.database!.prepare("DELETE FROM annotations WHERE annotation_id = ? AND doc_id = ?").run(annotationId, docId);
+    this.checkAnnotationVersion(docId, annotationId, ifMatch);
+    const { changes } = this.database!.prepare("DELETE FROM annotations WHERE annotation_id = ? AND doc_id = ?").run(annotationId, docId);
+    if (changes) this.publish({ topic: "annotations", docId });
     const target = resolveInsideRoot(this.root, `annotations/${docId}.json`);
     try {
       const raw = JSON.parse(await readFile(target, "utf-8")) as AnnotationFile;
@@ -3772,19 +4280,27 @@ export class KnowledgeStore {
   }
 
   async deleteAnnotationsForDoc(docId: string): Promise<void> {
-    await this.ensure();
-    this.database!.prepare("DELETE FROM annotations WHERE doc_id = ?").run(docId);
+    await this.annotationWrites.run(docId, async () => {
+      await this.ensure();
+      const { changes } = this.database!.prepare("DELETE FROM annotations WHERE doc_id = ?").run(docId);
+      if (changes) this.publish({ topic: "annotations", docId });
+    });
   }
 
   async migrateAnnotations(oldDocId: string, newDocId: string, _document: KnowledgeDocument): Promise<number> {
     await this.ensure();
-    const annotations = this.database!.prepare(
-      "SELECT * FROM annotations WHERE doc_id = ? AND orphaned = 0"
-    ).all(oldDocId) as unknown as Annotation[];
-    for (const a of annotations) {
-      this.database!.prepare("UPDATE annotations SET doc_id = ? WHERE annotation_id = ?").run(newDocId, a.annotation_id);
+    const count = this.moveAnnotationRows(oldDocId, newDocId);
+    if (count && oldDocId !== newDocId) {
+      this.publish({ topic: "annotations", docId: oldDocId });
+      this.publish({ topic: "annotations", docId: newDocId });
     }
-    return annotations.length;
+    return count;
+  }
+
+  private moveAnnotationRows(oldDocId: string, newDocId: string): number {
+    return Number(this.database!.prepare(
+      "UPDATE annotations SET doc_id = ? WHERE doc_id = ? AND orphaned = 0"
+    ).run(newDocId, oldDocId).changes);
   }
 
   async listAnnotationItems(): Promise<
@@ -3878,7 +4394,9 @@ export class KnowledgeStore {
       collections: this.countRowsWhere("items", "item_type = 'collection'"),
       collectionItems: this.countRows("collection_memberships"),
       batchJobs: this.countRows("batch_jobs"),
-      batchItems: this.countRows("batch_items")
+      batchItems: this.countRows("batch_items"),
+      translations: this.countRows("translations"),
+      translationParts: this.countRows("translation_parts")
     };
     const rows = Object.values(tables).reduce((sum, count) => sum + count, 0);
     const totalContentFiles = rawdocFiles + documentFiles + outlineFiles + markdownFiles + assetFiles;
@@ -3919,6 +4437,8 @@ export class KnowledgeStore {
     this.database!.exec("BEGIN");
     try {
       this.database!.exec(`
+        DELETE FROM translation_parts;
+        DELETE FROM translations;
         DELETE FROM annotations;
         DELETE FROM collection_memberships;
         DELETE FROM batch_items;
@@ -3934,6 +4454,7 @@ export class KnowledgeStore {
       this.database!.exec("ROLLBACK");
       throw error;
     }
+    this.invalidateDocument(null);
     this.searchIndex!.clearAll();
   }
 
@@ -3960,6 +4481,8 @@ export class KnowledgeStore {
     this.database!.exec("BEGIN");
     try {
       this.database!.exec(`
+        DELETE FROM translation_parts;
+        DELETE FROM translations;
         DELETE FROM annotations;
         DELETE FROM documents;
         UPDATE items SET active_doc_id = NULL, state = 'captured', parsed_at = NULL, updated_at = datetime('now');
@@ -3969,6 +4492,7 @@ export class KnowledgeStore {
       this.database!.exec("ROLLBACK");
       throw error;
     }
+    this.invalidateDocument(null);
     this.searchIndex!.clearAll();
   }
 

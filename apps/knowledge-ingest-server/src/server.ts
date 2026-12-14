@@ -1,9 +1,9 @@
 import cors from "@fastify/cors";
 import websocket from "@fastify/websocket";
-import fastify from "fastify";
+import fastify, { type FastifyReply } from "fastify";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
-  AIAnnotationGenerateRequestSchema,
   AnnotationSchema,
   BatchDiscoverRequestSchema,
   BatchJobCreateRequestSchema,
@@ -30,12 +30,15 @@ import {
   StoreClearRequestSchema,
   StructuredImportRequest,
   StructuredImportRequestSchema,
+  TranslationBundleResponse,
+  TranslationUnitsRequestSchema,
   urlHash
 } from "@uknowledge/knowledge-schema";
-import { createAIProvider } from "./ai-annotation/provider.js";
 import { CaptureAgentHub } from "./capture-agent.js";
+import { ChangeEvents } from "./change-events.js";
 import { createEmbedder } from "./embeddings/index.js";
-import { taskManager } from "./ai-annotation/task.js";
+import { createChatProvider, isLocalBaseUrl, type ChatProvider } from "./ai/provider/index.js";
+import { TranslationService, TranslationProviderUnavailableError, TranslationRequestError } from "./ai-translation/index.js";
 import { loadConfig, ServerConfig } from "./config.js";
 import { parseEpub, type CalibreMetadata, type PandocRunner, type TocEntry } from "./epub.js";
 import { GitHubClient, GitHubClientError } from "./github-client.js";
@@ -56,7 +59,7 @@ import { documentToMarkdown } from "./markdown.js";
 import { parseMarkdown, type MarkdownAssetInput } from "./markdown-import.js";
 import { parsePage, type ParsedPage } from "./parser.js";
 import { buildPackageManifest, PACKAGE_SCHEMA_VERSION, sha256Buffer, sha256Text } from "./package.js";
-import { guessContentType, InvalidOutlineError, type KnowledgeStore } from "./store.js";
+import { AnnotationConflictError, guessContentType, InvalidOutlineError, type KnowledgeStore } from "./store.js";
 import { CategoryItemConflictError, CategoryStoreRegistry } from "./category-store.js";
 import { RemoteSuiteClient } from "./sync/remote.js";
 import { DailySyncScheduler, SyncBusyError, SyncRunner } from "./sync/runner.js";
@@ -81,6 +84,8 @@ type RuntimeServerConfig = Omit<ServerConfig, "maxImportBytes" | "categories"> &
   maxImportBytes?: number;
   categories?: string[];
   epubPandocRunner?: PandocRunner;
+  /** Test seam: replaces the configured chat/translation provider. */
+  chatProvider?: ChatProvider;
 };
 
 export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
@@ -104,14 +109,41 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
   });
   app.register(websocket);
   const captureHub = new CaptureAgentHub();
+  const changeEvents = new ChangeEvents();
   const embedder = createEmbedder(config.embeddings);
   const requestedSearch = config.search ?? "fts";
   const effectiveSearch = requestedSearch === "hybrid" && !embedder ? "fts" : requestedSearch;
+  const chatConfig = config.chat;
+  const translationConfig = config.translation;
+  const aiEnabled = chatConfig?.enabled === true;
+  const translationEnabled = Boolean(translationConfig) && translationConfig?.enabled !== false;
+  let chatProvider: ChatProvider | undefined;
+  let translationService: TranslationService | undefined;
+  if (translationEnabled && translationConfig) {
+    if (aiEnabled) {
+      chatProvider = config.chatProvider ?? createChatProvider({
+        provider: chatConfig!.provider,
+        baseUrl: chatConfig!.baseUrl,
+        model: translationConfig.model,
+        apiKey: chatConfig!.apiKey,
+        temperature: chatConfig!.temperature,
+        timeoutMs: chatConfig!.timeoutMs,
+        allowRemote: chatConfig!.allowRemote,
+      });
+    }
+    translationService = new TranslationService({
+      provider: chatProvider,
+      config: translationConfig,
+      onUnitsChanged: (docId, targetLang) =>
+        changeEvents.publish(stores.currentCategory, { topic: "translations", docId, targetLang }),
+    });
+  }
   let shuttingDown = false;
   const stores = new CategoryStoreRegistry(config.storeRoot, {
     search: effectiveSearch,
     embedder,
     categories,
+    onChange: (category, change) => changeEvents.publish(category, change),
     onStoreInitialized: (_category, initializedStore) => {
       if (effectiveSearch !== "hybrid") return;
       setImmediate(() => {
@@ -207,6 +239,9 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
   });
 
   app.setErrorHandler(async (error, _request, reply) => {
+    if (error instanceof AnnotationConflictError) {
+      return reply.code(412).send({ error: "annotation_conflict", message: error.message });
+    }
     if (error instanceof CategoryItemConflictError) {
       await reply.code(error.statusCode).send({
         error: error.code,
@@ -277,6 +312,8 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
     stores.withCategory(requestedCategory, done);
   });
 
+  changeEvents.register(app, Boolean(translationService), () => stores.currentCategory);
+
   app.get("/api/health", async () => ({
     ok: true,
     service: "knowledge-ingest-server",
@@ -295,7 +332,22 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
     search: effectiveSearch,
     embeddings: embedder
       ? { provider: embedder.provider, model: embedder.model, dim: embedder.dim }
-      : { provider: "none" }
+      : { provider: "none" },
+    ai: {
+      enabled: aiEnabled,
+      provider: chatConfig?.provider ?? "none",
+      model: chatConfig?.model ?? null,
+      remote: chatConfig ? !isLocalBaseUrl(chatConfig.baseUrl) : false
+    },
+    translation: translationService
+      ? translationService.health()
+      : {
+          enabled: false,
+          defaultTargetLang: translationConfig?.targetLang ?? "zh-CN",
+          model: translationConfig?.model ?? null,
+          partChars: translationConfig?.partChars ?? 0,
+          concurrency: translationConfig?.concurrency ?? 1
+        }
   }));
 
   // ── Ingest routes ──────────────────────────────────────────────────────
@@ -550,7 +602,6 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
   app.post("/api/ingest/reparse", async (request) => {
     const input = KnowledgeCaptureReparseRequestSchema.parse(request.body);
     const capture = await store.loadCaptureByUrl(input.url);
-    const oldDocId = capture.item.activeDocId;
     const resolved = resolvedInputFromCapture(capture.rawdoc, capture.html);
     const parsed = await parsePage(resolved, { rawdocId: capture.rawdoc.rawdoc_id });
     const markdown = documentToMarkdown(parsed.document);
@@ -562,8 +613,7 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
       markdown
     });
     const status = itemStatus(await store.status(resolved.normalizedUrl), resolved.normalizedUrl);
-    const annotationWarnings = await migrateAnnotationsForReparse(store, oldDocId, parsed.document);
-    return { ...previewPayload(parsed), status, saved: true, paths, ...(annotationWarnings ? { annotationWarnings } : {}) };
+    return { ...previewPayload(parsed), status, saved: true, paths };
   });
 
   app.get("/api/categories", async () => ({ categories, defaultCategory: "default" }));
@@ -632,9 +682,15 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
     return store.loadItemDetail(params.itemId);
   });
 
+  const readerItemDetail = (itemId: string) => store.loadItemDetail(itemId).catch((error: unknown) => {
+    if (error instanceof Error && error.message === "Item not found") return undefined;
+    throw error;
+  });
+
   app.get("/api/reader/:itemId/bootstrap", async (request, reply) => {
     const params = request.params as { itemId: string };
-    const detail = await store.loadItemDetail(params.itemId);
+    const detail = await readerItemDetail(params.itemId);
+    if (!detail) return reply.code(404).send({ error: "item_not_found" });
     const documentId = detail.document?.doc_id ?? detail.item.activeDocId ?? null;
     const [outline, annotations] = documentId
       ? await Promise.all([
@@ -853,9 +909,10 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
     return { doc_id: params.docId, annotations: await store.loadAnnotations(params.docId) };
   });
 
-  app.get("/api/items/:itemId/annotations", async (request) => {
+  app.get("/api/items/:itemId/annotations", async (request, reply) => {
     const params = request.params as { itemId: string };
-    const detail = await store.loadItemDetail(params.itemId);
+    const detail = await readerItemDetail(params.itemId);
+    if (!detail) return reply.code(404).send({ error: "item_not_found" });
     const docId = detail.document?.doc_id ?? detail.item?.activeDocId;
     if (!docId) return { doc_id: null, annotations: [] };
     return { doc_id: docId, annotations: await store.loadAnnotations(docId) };
@@ -874,7 +931,8 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
     const docId = detail.document?.doc_id ?? detail.item?.activeDocId;
     if (!docId) throw new Error("Item has no active document");
     const annotation = AnnotationSchema.parse(request.body);
-    const saved = await store.saveAnnotation(docId, annotation);
+    if (request.headers["if-match"] && annotation.doc_id !== docId) throw new AnnotationConflictError();
+    const saved = await store.saveAnnotation(docId, annotation, request.headers["if-match"]);
     return { saved, annotation_id: annotation.annotation_id };
   });
 
@@ -889,7 +947,7 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
     const detail = await store.loadItemDetail(params.itemId);
     const docId = detail.document?.doc_id ?? detail.item?.activeDocId;
     if (!docId) throw new Error("Item has no active document");
-    await store.deleteAnnotation(docId, params.annotationId);
+    await store.deleteAnnotation(docId, params.annotationId, request.headers["if-match"]);
     return { deleted: true, annotation_id: params.annotationId };
   });
 
@@ -930,151 +988,296 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
     };
   });
 
-  const aiEnabled = process.env.KNOWLEDGE_AI_ENABLED === "true";
-  if (aiEnabled) {
-    const aiModel = process.env.KNOWLEDGE_AI_OLLAMA_MODEL ?? "qwen2.5:7b";
-    const aiProvider = createAIProvider({
-      enabled: true,
-      provider: process.env.KNOWLEDGE_AI_PROVIDER ?? "ollama",
-      model: aiModel,
-    });
+  if (translationService) {
+    const translationEtag = (bundle: TranslationBundleResponse): string => {
+      const payload = JSON.stringify({
+        docId: bundle.docId,
+        targetLang: bundle.targetLang,
+        translation: bundle.translation
+          ? {
+              translationId: bundle.translation.translationId,
+              status: bundle.translation.status,
+              model: bundle.translation.model,
+              promptVersion: bundle.translation.promptVersion,
+              planHash: bundle.translation.planHash,
+              unitCount: bundle.translation.unitCount,
+              completedCount: bundle.translation.completedCount,
+              failedCount: bundle.translation.failedCount
+            }
+          : null,
+        parts: bundle.parts.map((part) => ({
+          partId: part.partId,
+          partIndex: part.partIndex,
+          sourceHash: part.sourceHash,
+          sourceChars: part.sourceChars,
+          status: part.status,
+          origin: part.origin,
+          content: part.content,
+          error: part.error
+        })),
+        plan: bundle.plan
+      });
+      return `"${createHash("sha256").update(payload).digest("hex")}"`;
+    };
 
-    app.post("/api/documents/:docId/ai-annotations", async (request, reply) => {
-      const params = request.params as { docId: string };
-      const body = AIAnnotationGenerateRequestSchema.parse(request.body);
-      const types = body.types ?? ["summary"];
-      const force = body.force ?? false;
-
-      // Pre-check Ollama
-      const ollamaBaseUrl = process.env.KNOWLEDGE_AI_OLLAMA_BASE_URL ?? "http://localhost:11434";
-      try {
-        const healthResp = await fetch(`${ollamaBaseUrl}/v1/models`, {
-          signal: AbortSignal.timeout(10000),
-        });
-        if (!healthResp.ok) {
-          reply.code(503);
-          return { error: `Ollama not available (status ${healthResp.status})` };
-        }
-        const healthData = await healthResp.json() as { data?: Array<{ id: string }> };
-        const models = healthData.data?.map((m: { id: string }) => m.id) ?? [];
-        if (!models.includes(aiModel)) {
-          reply.code(503);
-          return { error: `Model "${aiModel}" not found in Ollama. Available: ${models.join(", ")}` };
-        }
-      } catch (err) {
+    const translationError = (reply: FastifyReply, error: unknown) => {
+      if (error instanceof TranslationProviderUnavailableError) {
         reply.code(503);
-        return { error: `Cannot reach Ollama at ${ollamaBaseUrl}: ${err instanceof Error ? err.message : String(err)}` };
+        return { error: "provider_unavailable", message: error.message };
       }
-
-      const document = await store.loadDocument(params.docId);
-      if (!document) {
-        reply.code(404);
-        return { error: "Document not found" };
+      if (error instanceof TranslationRequestError) {
+        reply.code(error.statusCode);
+        return { error: error.code, message: error.message };
       }
-
-      let headingIds = body.section_ids;
-      if (!headingIds || headingIds.length === 0) {
-        headingIds = document.sections
-          .filter((s) => s.type === "heading" && s.section_id)
-          .map((s) => s.section_id!);
+      if (error instanceof z.ZodError) {
+        reply.code(400);
+        return {
+          error: "invalid_request",
+          message: error.issues.map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`).join("; ")
+        };
       }
+      throw error;
+    };
 
-      if (types.includes("summary")) {
-        const invalidIds = headingIds.filter((id) => {
-          const s = document.sections.find((sec) => sec.section_id === id);
-          return !s || s.type !== "heading";
-        });
-        if (invalidIds.length > 0) {
-          reply.code(400);
-          return { error: `summary requires heading sections, invalid: ${invalidIds.join(", ")}` };
+    const resolveItemDocId = async (itemId: string): Promise<string> => {
+      let detail: Awaited<ReturnType<typeof store.loadItemDetail>>;
+      try {
+        detail = await store.loadItemDetail(itemId);
+      } catch (error) {
+        if (error instanceof Error && error.message === "Item not found") {
+          throw new TranslationRequestError("no_document", "Item not found", 404);
         }
+        throw error;
       }
-
-      const { task, replaced } = taskManager.createTask(
-        aiProvider, store, document, aiModel, headingIds, force
-      );
-      void task.start();
-
-      const state = task.toState();
-      return { ...state, ...(replaced ? { replaced } : {}) };
-    });
-
-    // Item-first AI annotation route
-    app.post("/api/items/:itemId/ai-annotations", async (request, reply) => {
-      const params = request.params as { itemId: string };
-      const body = AIAnnotationGenerateRequestSchema.parse(request.body);
-      const detail = await store.loadItemDetail(params.itemId);
       const docId = detail.document?.doc_id ?? detail.item?.activeDocId;
-      if (!docId) {
-        reply.code(404);
-        return { error: "Item has no active document" };
+      if (!docId) throw new TranslationRequestError("no_document", "Item has no active document", 404);
+      return docId;
+    };
+
+    const sendTranslationBundle = async (
+      request: { headers: Record<string, string | string[] | undefined> },
+      reply: FastifyReply,
+      bundle: TranslationBundleResponse
+    ) => {
+      const etag = translationEtag(bundle);
+      reply.header("ETag", etag);
+      if (matchesEtag(request.headers["if-none-match"], etag)) {
+        reply.code(304).send();
+        return;
       }
-      const document = await store.loadDocument(docId);
-      if (!document) {
-        reply.code(404);
-        return { error: "Document not found" };
+      return bundle;
+    };
+
+    const queryString = (value: unknown): string | undefined =>
+      typeof value === "string" && value.trim() ? value.trim() : undefined;
+
+    const queryNumber = (value: unknown): number | undefined => {
+      const raw = queryString(value);
+      if (raw == null) return undefined;
+      const number = Number(raw);
+      return Number.isFinite(number) ? number : undefined;
+    };
+
+    const querySectionIds = (value: unknown): string[] | undefined => {
+      const values = Array.isArray(value) ? value : value == null ? [] : [value];
+      const ids = values
+        .flatMap((entry) => String(entry).split(","))
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+      return ids.length > 0 ? ids : undefined;
+    };
+
+    const sourceOptions = (query: Record<string, unknown>) => ({
+      targetLang: queryString(query.target_lang) ?? queryString(query.targetLang),
+      maxChars: queryNumber(query.max_chars) ?? queryNumber(query.maxChars),
+      cursor: queryNumber(query.cursor),
+      contextChars: queryNumber(query.context_chars) ?? queryNumber(query.contextChars),
+      sectionIds: querySectionIds(query.section_ids) ?? querySectionIds(query.sectionIds)
+    });
+
+    app.get("/api/items/:itemId/translations", async (request, reply) => {
+      const params = request.params as { itemId: string };
+      const query = request.query as { target_lang?: string; targetLang?: string };
+      try {
+        const docId = await resolveItemDocId(params.itemId);
+        const bundle = await translationService.getBundle(
+          store,
+          { itemId: params.itemId, docId },
+          query.target_lang ?? query.targetLang
+        );
+        return await sendTranslationBundle(request, reply, bundle);
+      } catch (error) {
+        return translationError(reply, error);
       }
-      let headingIds = body.section_ids;
-      if (!headingIds || headingIds.length === 0) {
-        headingIds = document.sections
-          .filter((s) => s.type === "heading" && s.section_id)
-          .map((s) => s.section_id!);
+    });
+
+    app.get("/api/documents/:docId/translations", async (request, reply) => {
+      const params = request.params as { docId: string };
+      const query = request.query as { target_lang?: string; targetLang?: string; itemId?: string };
+      try {
+        const bundle = await translationService.getBundle(
+          store,
+          { itemId: query.itemId ?? null, docId: params.docId },
+          query.target_lang ?? query.targetLang
+        );
+        return await sendTranslationBundle(request, reply, bundle);
+      } catch (error) {
+        return translationError(reply, error);
       }
-      const { task, replaced } = taskManager.createTask(
-        aiProvider, store, document, aiModel, headingIds, body.force ?? false
-      );
-      void task.start();
-      const state = task.toState();
-      return { ...state, ...(replaced ? { replaced } : {}) };
     });
 
-    app.get("/api/tasks/:taskId", async (request, reply) => {
-      const params = request.params as { taskId: string };
-      const task = taskManager.getTask(params.taskId);
-      if (!task) {
-        reply.code(404);
-        return { error: "Task not found" };
+    app.get("/api/items/:itemId/translations/summary", async (request, reply) => {
+      const params = request.params as { itemId: string };
+      try {
+        const docId = await resolveItemDocId(params.itemId);
+        return await translationService.listTranslations(store, { itemId: params.itemId, docId });
+      } catch (error) {
+        return translationError(reply, error);
       }
-      return task.toState();
     });
 
-    app.delete("/api/tasks/:taskId", async (request) => {
-      const params = request.params as { taskId: string };
-      const task = taskManager.getTask(params.taskId);
-      if (!task) return { cancelled: false, error: "Task not found" };
-      const completed = task.completed;
-      taskManager.cancelTask(params.taskId);
-      return { cancelled: true, task_id: params.taskId, completed };
+    app.get("/api/documents/:docId/translations/summary", async (request, reply) => {
+      const params = request.params as { docId: string };
+      const query = request.query as { itemId?: string };
+      try {
+        return await translationService.listTranslations(store, {
+          itemId: query.itemId ?? null,
+          docId: params.docId
+        });
+      } catch (error) {
+        return translationError(reply, error);
+      }
     });
 
-    app.patch("/api/tasks/:taskId/headings", async (request, reply) => {
-      const params = request.params as { taskId: string };
-      const body = request.body as { add?: string[]; remove?: string[] } | undefined;
-      const task = taskManager.getTask(params.taskId);
-      if (!task) { reply.code(404); return { error: "Task not found" }; }
-
-      let added = 0;
-      let removed = 0;
-      if (body?.add) added = task.addHeadings(body.add, false);
-      if (body?.remove) removed = task.removeHeadings(body.remove);
-      return { added, removed, state: task.toState() };
+    app.get("/api/items/:itemId/translation-source", async (request, reply) => {
+      const params = request.params as { itemId: string };
+      try {
+        const docId = await resolveItemDocId(params.itemId);
+        return await translationService.getSource(
+          store,
+          { itemId: params.itemId, docId },
+          sourceOptions(request.query as Record<string, unknown>)
+        );
+      } catch (error) {
+        return translationError(reply, error);
+      }
     });
 
-    app.post("/api/tasks/:taskId/pause", async (request, reply) => {
-      const params = request.params as { taskId: string };
-      const task = taskManager.getTask(params.taskId);
-      if (!task) { reply.code(404); return { error: "Task not found" }; }
-      task.pause();
-      return task.toState();
+    app.get("/api/documents/:docId/translation-source", async (request, reply) => {
+      const params = request.params as { docId: string };
+      const query = request.query as Record<string, unknown>;
+      try {
+        return await translationService.getSource(
+          store,
+          { itemId: queryString(query.itemId) ?? null, docId: params.docId },
+          sourceOptions(query)
+        );
+      } catch (error) {
+        return translationError(reply, error);
+      }
     });
 
-    app.post("/api/tasks/:taskId/resume", async (request, reply) => {
-      const params = request.params as { taskId: string };
-      const task = taskManager.getTask(params.taskId);
-      if (!task) { reply.code(404); return { error: "Task not found" }; }
-      task.resume();
-      return task.toState();
+    app.put("/api/items/:itemId/translations/units", async (request, reply) => {
+      const params = request.params as { itemId: string };
+      try {
+        const body = TranslationUnitsRequestSchema.parse(request.body ?? {});
+        const docId = await resolveItemDocId(params.itemId);
+        const bundle = await translationService.saveUnits(
+          store,
+          { itemId: params.itemId, docId },
+          body
+        );
+        return await sendTranslationBundle(request, reply, bundle);
+      } catch (error) {
+        return translationError(reply, error);
+      }
     });
+
+    app.put("/api/documents/:docId/translations/units", async (request, reply) => {
+      const params = request.params as { docId: string };
+      const query = request.query as { itemId?: string };
+      try {
+        const body = TranslationUnitsRequestSchema.parse(request.body ?? {});
+        const bundle = await translationService.saveUnits(
+          store,
+          { itemId: query.itemId ?? null, docId: params.docId },
+          body
+        );
+        return await sendTranslationBundle(request, reply, bundle);
+      } catch (error) {
+        return translationError(reply, error);
+      }
+    });
+
+    app.delete("/api/items/:itemId/translations/units", async (request, reply) => {
+      const params = request.params as { itemId: string };
+      const query = request.query as Record<string, unknown>;
+      try {
+        const docId = await resolveItemDocId(params.itemId);
+        return await translationService.deleteUnits(
+          store,
+          { itemId: params.itemId, docId },
+          queryString(query.target_lang) ?? queryString(query.targetLang),
+          {
+            partIds: querySectionIds(query.part_ids) ?? querySectionIds(query.partIds),
+            sectionIds: querySectionIds(query.section_ids) ?? querySectionIds(query.sectionIds)
+          }
+        );
+      } catch (error) {
+        return translationError(reply, error);
+      }
+    });
+
+    app.delete("/api/documents/:docId/translations/units", async (request, reply) => {
+      const params = request.params as { docId: string };
+      const query = request.query as Record<string, unknown>;
+      try {
+        return await translationService.deleteUnits(
+          store,
+          { itemId: queryString(query.itemId) ?? null, docId: params.docId },
+          queryString(query.target_lang) ?? queryString(query.targetLang),
+          {
+            partIds: querySectionIds(query.part_ids) ?? querySectionIds(query.partIds),
+            sectionIds: querySectionIds(query.section_ids) ?? querySectionIds(query.sectionIds)
+          }
+        );
+      } catch (error) {
+        return translationError(reply, error);
+      }
+    });
+
+    app.delete("/api/items/:itemId/translations", async (request, reply) => {
+      const params = request.params as { itemId: string };
+      const query = request.query as { target_lang?: string; targetLang?: string };
+      try {
+        const docId = await resolveItemDocId(params.itemId);
+        const deleted = await translationService.deleteTranslation(
+          store,
+          docId,
+          query.target_lang ?? query.targetLang
+        );
+        return { deleted, docId, targetLang: query.target_lang ?? query.targetLang ?? translationConfig!.targetLang };
+      } catch (error) {
+        return translationError(reply, error);
+      }
+    });
+
+    app.delete("/api/documents/:docId/translations", async (request, reply) => {
+      const params = request.params as { docId: string };
+      const query = request.query as { target_lang?: string; targetLang?: string };
+      try {
+        const deleted = await translationService.deleteTranslation(
+          store,
+          params.docId,
+          query.target_lang ?? query.targetLang
+        );
+        return { deleted, docId: params.docId, targetLang: query.target_lang ?? query.targetLang ?? translationConfig!.targetLang };
+      } catch (error) {
+        return translationError(reply, error);
+      }
+    });
+  } else if (aiEnabled) {
+    app.log.warn("AI is enabled but translation storage is disabled");
   }
 
   app.get("/api/assets/:assetId", async (request, reply) => {
@@ -1644,17 +1847,13 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
           creators: capture.item.creators,
           identityHash: capture.item.identityHash
         });
-        const annotationWarnings = await migrateAnnotationsForReparse(
-          store, oldDocId, documentWithAssets
-        );
         return {
           knowledgeItem: result.knowledgeItem,
           rawdoc,
           document: documentWithAssets,
           markdown,
           saved: true as const,
-          paths: result.paths,
-          ...(annotationWarnings ? { annotationWarnings } : {})
+          paths: result.paths
         };
       } finally {
         await parsed.cleanup();
@@ -1722,9 +1921,6 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
           tags: capture.item.tags,
           identityHash: capture.item.identityHash
         });
-        const annotationWarnings = await migrateAnnotationsForReparse(
-          store, oldDocId, documentWithAssets
-        );
         return {
           knowledgeItem: result.knowledgeItem,
           rawdoc,
@@ -1732,8 +1928,7 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
           markdown,
           saved: true,
           paths: result.paths,
-          ...(parsed.warnings.length ? { warnings: parsed.warnings } : {}),
-          ...(annotationWarnings ? { annotationWarnings } : {})
+          ...(parsed.warnings.length ? { warnings: parsed.warnings } : {})
         };
       } finally {
         await parsed.cleanup();
@@ -1769,17 +1964,13 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
       creators: capture.item.creators,
       identityHash: capture.item.identityHash
     });
-    const annotationWarnings = await migrateAnnotationsForReparse(
-      store, oldDocId, documentWithAssets
-    );
     return {
       knowledgeItem: result.knowledgeItem,
       rawdoc,
       document: documentWithAssets,
       markdown,
       saved: true as const,
-      paths: result.paths,
-      ...(annotationWarnings ? { annotationWarnings } : {})
+      paths: result.paths
     };
   });
 
@@ -2500,7 +2691,6 @@ async function saveGitHubMarkdownDocument(
       }
     };
     const markdown = documentToMarkdown(parsed.document);
-    const previous = await store.loadItemDetail(itemId).catch(() => undefined);
     const result = await store.saveImportItem({
       itemId,
       sourceType: "markdown",
@@ -2519,9 +2709,6 @@ async function saveGitHubMarkdownDocument(
       contentExt: "md",
       category
     });
-    if (previous?.document?.doc_id && previous.document.doc_id !== result.document.doc_id) {
-      await store.migrateAnnotations(previous.document.doc_id, result.document.doc_id, result.document);
-    }
     return {
       knowledgeItem: result.knowledgeItem,
       rawdoc,
@@ -2723,14 +2910,4 @@ function githubErrorMessage(code: string): string {
     default:
       return "GitHub import failed.";
   }
-}
-
-async function migrateAnnotationsForReparse(
-  store: KnowledgeStore,
-  oldDocId: string | undefined,
-  document: KnowledgeDocument
-): Promise<Record<string, unknown> | null> {
-  if (!oldDocId) return null;
-  await store.migrateAnnotations(oldDocId, document.doc_id, document);
-  return null;
 }

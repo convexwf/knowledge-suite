@@ -51,6 +51,7 @@ import {
   type MarkdownImportParams,
   type StructuredImportParams,
 } from "./ingest-client.js";
+import { callTranslationTool, isTranslationTool, translationTools } from "./translation-tools.js";
 
 const pageSnapshotInputSchema = {
   type: "object",
@@ -748,6 +749,7 @@ export function createServer(): Server {
           required: ["docId", "authorName", "annotations"],
         },
       },
+      ...translationTools,
     ],
   }));
 
@@ -984,6 +986,10 @@ export function createServer(): Server {
         };
       }
       default:
+        if (isTranslationTool(name)) {
+          const result = await callTranslationTool(name, args ?? {});
+          return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+        }
         throw new Error(`Unknown tool: ${name}`);
     }
   });

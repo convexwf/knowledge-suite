@@ -53,7 +53,7 @@
 
 ## 主库与检索库的职责
 
-`<category>.main.sqlite3` 保存条目与文档元数据、URL aliases、阅读进度、批注、合集和导入任务等 Reader 与写入流程需要的权威数据。这些表不按 item 水平分片。
+`<category>.main.sqlite3` 保存条目与文档元数据、URL aliases、阅读进度、批注、翻译计划、合集和导入任务等 Reader 与写入流程需要的权威数据。翻译使用 `translations`（每个 `(doc_id, target_lang)` 一行）和 `translation_parts`（逐段译文、锚点和校验状态）两张表；它们随 category 隔离，不进入检索分片。这些表不按 item 水平分片。
 
 每个 `<category>.search.<id>.sqlite3` 保存 `chunks`、`chunks_fts` 和 `chunk_embeddings`。这些表按 itemId 放在同一个文件中，避免 FTS 与向量查询跨数据库关联。`chunks` 还保存搜索结果所需的 `normalized_url`、`source_type` 和 `category`，搜索结果不需要逐条回查主库。
 
@@ -75,7 +75,7 @@ Reader 列表、详情、批注和阅读进度访问 category 主库及内容文
 
 ## 初始化与已有数据库
 
-新建 category 时，主库和检索库使用当前 schema 初始化；已有主库必须是 schema version 20。服务不会自动转换旧 schema，也不会把 `index/categories/<category>.sqlite3` 搬到新目录。旧路径文件会留在磁盘上，但当前版本不扫描、不打开、不删除它们。
+新建 category 时，主库和检索库使用当前 schema 初始化；已有主库必须是 schema version 22；v20 和 v21 会沿顺序迁移链升级，其他版本不会被自动转换。服务也不会把 `index/categories/<category>.sqlite3` 搬到新目录。旧路径文件会留在磁盘上，但当前版本不扫描、不打开、不删除它们。
 
 检索分片映射缺失时，只有在目录里还没有该 category 的检索分片文件时，服务才会初始化新的空映射；若分片文件已经存在却没有映射，服务会报错，避免静默生成不完整的索引。已有 item 的 chunks、FTS 和向量应通过 `POST /api/search/reindex` 从当前 Document 重建；主库不承担该索引数据的兼容迁移。
 

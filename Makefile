@@ -25,7 +25,7 @@ help: ## Show all targets
 	@echo ""
 	@echo "── Setup ──"
 	@echo "  setup                  Install deps + build all (one-click bootstrap)"
-	@echo "  setup-ai               setup + verify Ollama model for AI summary"
+	@echo "  setup-ai               setup + verify Ollama model for chat features"
 	@echo ""
 	@echo "── Build & Check ──"
 	@echo "  build                  Build all packages"
@@ -42,7 +42,7 @@ help: ## Show all targets
 	@echo "  rebuild                Rebuild extension + Docker image, then start"
 	@echo "  rebuild-ai             rebuild + start with AI enabled"
 	@echo ""
-	@echo "── AI Summary (experimental) ──"
+	@echo "── AI / Translation ──"
 	@echo "  ai-pull-model          Pull AI model via Ollama"
 	@echo ""
 	@echo "── Import ──"
@@ -87,7 +87,7 @@ setup: ## Install deps and build all packages
 	@echo "  Server endpoint: http://$(SERVER_HOST):$(SERVER_PORT)"
 	@echo "  Token:           $(SERVER_TOKEN)"
 	@echo ""
-	@echo "  AI summary (experimental): make setup-ai"
+	@echo "  Reader translation: write via MCP tools (AI not required)"
 	@echo "────────────────────────────────────────────────────────────"
 
 setup-ai: setup ## setup + verify Ollama model (experimental)
@@ -147,7 +147,7 @@ rebuild-ai: build-extension ## rebuild + start with AI enabled
 	KNOWLEDGE_TOKEN=$(SERVER_TOKEN) docker compose up -d --build
 	@echo "Server at http://$(SERVER_HOST):$(SERVER_PORT)"
 
-# ── AI Summary (experimental) ──────────────────────────────────────────────
+# ── AI / Translation ───────────────────────────────────────────────────────
 
 ai-pull-model: ## Pull AI model via Ollama (AI_MODEL=$(AI_MODEL))
 	@if ! command -v ollama >/dev/null 2>&1; then \

@@ -1,13 +1,10 @@
 import {
-  AIAnnotationGenerateRequest,
-  AIAnnotationGenerateResult,
   Annotation,
   AnnotationDeleteAllResult,
   AnnotationDeleteResult,
   AnnotationItemListResult,
   AnnotationListResult,
   AnnotationSaveResult,
-  TaskState,
   ExtensionSettings,
   HealthResult,
   EpubImportResult,
@@ -45,7 +42,8 @@ import {
   StoreClearResult,
   StoreMaintenanceScan,
   STORE_CLEAR_CONFIRMATION,
-  STORE_CLEAR_PARSED_CONFIRMATION
+  STORE_CLEAR_PARSED_CONFIRMATION,
+  TranslationBundleResponse
 } from "./types.js";
 
 /** Side-panel list item enriched with URL info derived from item identity. */
@@ -116,7 +114,7 @@ export interface KnowledgeApiClient {
   listTags(category?: string): Promise<{ tags: Array<{ tag: string; count: number }> }>;
   search(query: string, filters?: { limit?: number; category?: string }): Promise<KnowledgeSearchResponse>;
   item(itemId: string): Promise<KnowledgeItemDetailResult>;
-  readerBootstrap(itemId: string, etag?: string): Promise<ConditionalApiResponse<ReaderBootstrapResult>>;
+  readerBootstrap(itemId: string, etag?: string, signal?: AbortSignal): Promise<ConditionalApiResponse<ReaderBootstrapResult>>;
   updateReadingProgress(itemId: string, sectionId: string | null, expectedRevision: number): Promise<ReadingProgressUpdateResult>;
   importEpub(body: {
     file: File;
@@ -183,14 +181,18 @@ export interface KnowledgeApiClient {
     previous: { itemId: string; title?: string; normalizedUrl?: string } | null;
     next: { itemId: string; title?: string; normalizedUrl?: string } | null;
   }>;
-  itemAnnotations(itemId: string): Promise<AnnotationListResult>;
-  saveItemAnnotation(itemId: string, annotation: Annotation): Promise<AnnotationSaveResult>;
-  deleteItemAnnotation(itemId: string, annotationId: string): Promise<AnnotationDeleteResult>;
+  itemAnnotations(itemId: string, signal?: AbortSignal): Promise<AnnotationListResult>;
+  saveItemAnnotation(itemId: string, annotation: Annotation, expectedUpdatedAt?: string): Promise<AnnotationSaveResult>;
+  deleteItemAnnotation(itemId: string, annotationId: string, expectedUpdatedAt?: string): Promise<AnnotationDeleteResult>;
   deleteAnnotationsForItem(itemId: string): Promise<AnnotationDeleteAllResult>;
-  listAnnotationItems(): Promise<AnnotationItemListResult>;
-  createItemAITask(itemId: string, body: AIAnnotationGenerateRequest): Promise<TaskState>;
-  getTask(taskId: string): Promise<TaskState>;
-  cancelTask(taskId: string): Promise<{ cancelled: boolean; task_id: string; completed: number }>;
+  listAnnotationItems(signal?: AbortSignal): Promise<AnnotationItemListResult>;
+  itemTranslations(
+    itemId: string,
+    targetLang: string,
+    etag?: string,
+    signal?: AbortSignal
+  ): Promise<ConditionalApiResponse<TranslationBundleResponse>>;
+  deleteItemTranslation(itemId: string, targetLang: string): Promise<{ deleted: boolean }>;
 }
 
 export interface ConditionalApiResponse<T> {
@@ -376,12 +378,12 @@ export function createKnowledgeApiClient(settings: ExtensionSettings, category =
       undefined,
       options
     ),
-    readerBootstrap: (itemId, etag) => requestConditionalJson<ReaderBootstrapResult>(
+    readerBootstrap: (itemId, etag, signal) => requestConditionalJson<ReaderBootstrapResult>(
       baseUrl,
       settings.token,
       `/api/reader/${encodeURIComponent(itemId)}/bootstrap`,
       etag,
-      options
+      { ...options, signal }
     ),
     updateReadingProgress: (itemId, sectionId, expectedRevision) => request<ReadingProgressUpdateResult>(
       baseUrl,
@@ -644,29 +646,29 @@ export function createKnowledgeApiClient(settings: ExtensionSettings, category =
       undefined,
       options
     ),
-    itemAnnotations: (itemId) => request<AnnotationListResult>(
+    itemAnnotations: (itemId, signal) => request<AnnotationListResult>(
       baseUrl,
       settings.token,
       "GET",
       `/api/items/${encodeURIComponent(itemId)}/annotations`,
       undefined,
-      options
+      { ...options, signal }
     ),
-    saveItemAnnotation: (itemId, annotation) => request<AnnotationSaveResult>(
+    saveItemAnnotation: (itemId, annotation, expectedUpdatedAt) => request<AnnotationSaveResult>(
       baseUrl,
       settings.token,
       "POST",
       `/api/items/${encodeURIComponent(itemId)}/annotations`,
       annotation,
-      options
+      { ...options, expectedUpdatedAt }
     ),
-    deleteItemAnnotation: (itemId, annotationId) => request<AnnotationDeleteResult>(
+    deleteItemAnnotation: (itemId, annotationId, expectedUpdatedAt) => request<AnnotationDeleteResult>(
       baseUrl,
       settings.token,
       "DELETE",
       `/api/items/${encodeURIComponent(itemId)}/annotations/${encodeURIComponent(annotationId)}`,
       undefined,
-      options
+      { ...options, expectedUpdatedAt }
     ),
     deleteAnnotationsForItem: (itemId) => request<AnnotationDeleteAllResult>(
       baseUrl,
@@ -676,39 +678,35 @@ export function createKnowledgeApiClient(settings: ExtensionSettings, category =
       undefined,
       options
     ),
-    listAnnotationItems: () => request<AnnotationItemListResult>(
+    listAnnotationItems: (signal) => request<AnnotationItemListResult>(
       baseUrl,
       settings.token,
       "GET",
       "/api/annotations",
       undefined,
-      options
+      { ...options, signal }
     ),
-    createItemAITask: (itemId, body) => request<TaskState>(
+    itemTranslations: (itemId, targetLang, etag, signal) => requestConditionalJson<TranslationBundleResponse>(
       baseUrl,
       settings.token,
-      "POST",
-      `/api/items/${encodeURIComponent(itemId)}/ai-annotations`,
-      body,
-      { timeoutMs: 30000 }
+      `/api/items/${encodeURIComponent(itemId)}/translations?target_lang=${encodeURIComponent(targetLang)}`,
+      etag,
+      { ...options, signal }
     ),
-    getTask: (taskId) => request<TaskState>(
-      baseUrl,
-      settings.token,
-      "GET",
-      `/api/tasks/${encodeURIComponent(taskId)}`,
-      undefined,
-      options
-    ),
-    cancelTask: (taskId) => request<{ cancelled: boolean; task_id: string; completed: number }>(
+    deleteItemTranslation: (itemId, targetLang) => request<{ deleted: boolean }>(
       baseUrl,
       settings.token,
       "DELETE",
-      `/api/tasks/${encodeURIComponent(taskId)}`,
+      `/api/items/${encodeURIComponent(itemId)}/translations?target_lang=${encodeURIComponent(targetLang)}`,
       undefined,
       options
     ),
   };
+}
+
+function requestSignal(options?: { timeoutMs: number; signal?: AbortSignal }): AbortSignal {
+  const timeout = AbortSignal.timeout(options?.timeoutMs ?? 15000);
+  return options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
 }
 
 async function requestConditionalJson<T>(
@@ -718,34 +716,23 @@ async function requestConditionalJson<T>(
   etag?: string,
   options?: { timeoutMs: number; signal?: AbortSignal; category?: string }
 ): Promise<ConditionalApiResponse<T>> {
-  const abortController = new AbortController();
-  const timeout = globalThis.setTimeout(() => abortController.abort(), options?.timeoutMs ?? 15000);
-  const externalSignal = options?.signal;
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      globalThis.clearTimeout(timeout);
-      throw new DOMException("Aborted", "AbortError");
-    }
-    externalSignal.addEventListener("abort", () => abortController.abort(), { once: true });
-  }
-
+  const signal = requestSignal(options);
   let response: Response;
   try {
     response = await fetch(`${baseUrl}${categoryScopedPath(path, options?.category)}`, {
       method: "GET",
+      cache: "no-store",
       headers: {
         authorization: `Bearer ${token}`,
         ...(etag ? { "if-none-match": etag } : {})
       },
-      signal: abortController.signal
+      signal
     });
   } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") {
+    if (signal.reason?.name === "TimeoutError") {
       throw new Error(`Request timed out after ${options?.timeoutMs ?? 15000}ms`);
     }
     throw error;
-  } finally {
-    globalThis.clearTimeout(timeout);
   }
 
   if (response.status === 304) {
@@ -768,39 +755,26 @@ async function request<T>(
   method: "DELETE" | "GET" | "POST" | "PUT",
   path: string,
   body?: unknown,
-  options?: { timeoutMs: number; signal?: AbortSignal; category?: string }
+  options?: { timeoutMs: number; signal?: AbortSignal; category?: string; expectedUpdatedAt?: string }
 ): Promise<T> {
-  const abortController = new AbortController();
-  const timeout = globalThis.setTimeout(() => abortController.abort(), options?.timeoutMs ?? 15000);
-
-  // Merge external signal with internal timeout
-  const externalSignal = options?.signal;
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      globalThis.clearTimeout(timeout);
-      throw new DOMException("Aborted", "AbortError");
-    }
-    externalSignal.addEventListener("abort", () => abortController.abort(), { once: true });
-  }
-
+  const signal = requestSignal(options);
   let response: Response;
   try {
     response = await fetch(`${baseUrl}${categoryScopedPath(path, options?.category)}`, {
       method,
       headers: {
+        ...(options?.expectedUpdatedAt ? { "if-match": JSON.stringify(options.expectedUpdatedAt) } : {}),
         ...(body ? { "content-type": "application/json" } : {}),
         authorization: `Bearer ${token}`
       },
       body: body ? JSON.stringify(body) : undefined,
-      signal: abortController.signal
+      signal
     });
   } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") {
+    if (signal.reason?.name === "TimeoutError") {
       throw new Error(`Request timed out after ${options?.timeoutMs ?? 15000}ms`);
     }
     throw error;
-  } finally {
-    globalThis.clearTimeout(timeout);
   }
 
   if (!response.ok) {

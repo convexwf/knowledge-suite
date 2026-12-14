@@ -1,4 +1,7 @@
 import { createKnowledgeApiClient, ReadingProgressConflictError } from "./api-client.js";
+import { subscribeToChanges } from "./change-subscription.js";
+import { PageFeedback } from "./page-feedback.js";
+import { annotationSnapshot, translationSnapshot } from "./sync-changes.js";
 import {
   annotationHasNote,
   annotationKind,
@@ -8,9 +11,9 @@ import {
   annotationTextRef,
   annotationTodoDone
 } from "./annotation-utils.js";
-import { applyCascadeSelection, normalizeHeadingSelections } from "./heading-cascade.js";
 import { stripSectionAnchors } from "./markdown-utils.js";
-import { renderDocument } from "./reader-renderer.js";
+import { renderDocument, renderTranslationPart } from "./reader-renderer.js";
+import { groupTranslationParts, type TranslationDisplayGroup } from "./translation-layout.js";
 import { buildSectionElementIndex, sectionIdAtReadingLine } from "./reader-progress.js";
 import { collectSectionIds, nearestOutlineTarget } from "./reader-outline-sync.js";
 import { getSettings, setActiveServerProfile } from "./settings.js";
@@ -19,15 +22,19 @@ import { hasServerProfileChange, renderServerProfileOptions } from "./server-pro
 import { openKnowledgePage } from "./tabs.js";
 import {
   CachedReadingProgress,
+  deleteCachedReaderItem,
   getCachedAsset,
   getCachedProgress,
   getCachedReaderItem,
+  getCachedTranslation,
   getReaderCacheScope,
   getReaderItemCacheKey,
   getReaderProgressCacheKey,
+  getReaderTranslationCacheKey,
   putCachedAsset,
   putCachedProgress,
-  putCachedReaderItem
+  putCachedReaderItem,
+  putCachedTranslation
 } from "./reader-cache.js";
 import {
   Annotation,
@@ -38,14 +45,15 @@ import {
   ReaderBootstrapResult,
   ReadingProgressSnapshot,
   RawDoc,
-  SummaryAnnotation
+  TranslationBundlePart,
+  TranslationBundleResponse
 } from "./types.js";
 
 const titleOutput = mustGet<HTMLElement>("reader-title");
 const kickerOutput = mustGet<HTMLElement>("reader-kicker");
 const metaOutput = mustGet<HTMLElement>("reader-meta");
 const contentOutput = mustGet<HTMLElement>("reader-content");
-const toastOutput = mustGet<HTMLElement>("reader-toast");
+const feedback = new PageFeedback(mustGet<HTMLElement>("reader-toast"));
 const outlineOutput = mustGet<HTMLElement>("outline-list");
 const exportButton = mustGet<HTMLButtonElement>("export-markdown");
 const readerCacheStatus = mustGet<HTMLElement>("reader-cache-status");
@@ -58,17 +66,6 @@ const annotationPanelToggle = mustGet<HTMLButtonElement>("annotation-panel-toggl
 const annotationBody = mustGet<HTMLElement>("annotation-body");
 const annotationPanel = mustGet<HTMLElement>("annotation-panel");
 const readerLayout = mustGet<HTMLElement>("reader-layout");
-const aiSummarizeBtn = mustGet<HTMLButtonElement>("ai-summarize");
-const aiDialog = mustGet<HTMLElement>("ai-dialog");
-const aiOverlay = mustGet<HTMLElement>("ai-overlay");
-const aiHeadingList = mustGet<HTMLElement>("ai-heading-list");
-const aiProgress = mustGet<HTMLElement>("ai-progress");
-const aiProgressText = mustGet<HTMLElement>("ai-progress-text");
-const aiProgressBar = mustGet<HTMLProgressElement>("ai-progress-bar");
-const aiGenerateBtn = mustGet<HTMLButtonElement>("ai-generate");
-const aiCancelBtn = mustGet<HTMLButtonElement>("ai-cancel");
-const aiSelectAllBtn = mustGet<HTMLButtonElement>("ai-select-all");
-const aiDeselectAllBtn = mustGet<HTMLButtonElement>("ai-deselect-all");
 const readerSourceOutput = mustGet<HTMLElement>("reader-source");
 const readerStateOutput = mustGet<HTMLElement>("reader-state");
 const readerCollectionOutput = mustGet<HTMLElement>("reader-collection");
@@ -90,9 +87,20 @@ let currentDocument: KnowledgeDocument | undefined;
 let currentItem: KnowledgeItem | undefined;
 let currentRawdoc: RawDoc | undefined;
 let currentReaderBootstrap: ReaderBootstrapResult | undefined;
+let readerEtag: string | undefined;
+let snapshotSequence = 0;
+let appliedAnnotationSequence = 0;
+let stopSubscription: (() => void) | undefined;
+let subscriptionKey = "";
+let hasLiveAnnotations = false;
+let hasLiveTranslation = false;
+let documentReload: Promise<void> | undefined;
+const hiddenAnnotationTypes = new Set<string>();
 let currentAnnotations: Annotation[] = [];
+let annotationToolbar: { element: HTMLElement; selection: AnnotationSelection } | undefined;
 let activeAnnotationEditorClose: ((reason: "cancel" | "saved") => void) | null = null;
-const annotationDrafts = new Map<string, { text: string; color: string; status: "open" | "done" }>();
+let checkAnnotationEditor: (() => boolean) | undefined;
+const annotationDrafts = new Map<string, { text: string; color: string; status: "open" | "done"; baseUpdatedAt?: string }>();
 const ANNOTATION_COLOR_PRESETS = ["#fff2a8", "#d7f0c2", "#cfe2ff", "#ffd7e6", "#e6d9ff", "#ffe2c2"];
 let currentDocId = "";
 let currentReaderCacheScope = "";
@@ -113,12 +121,15 @@ let collectionNavData: {
   next: { itemId: string; title?: string; normalizedUrl?: string } | null;
 } = { previous: null, next: null };
 const objectUrls = new Set<string>();
-let aiAbortController: AbortController | null = null;
-let aiTaskId: string | null = null;
-let aiPollCleanup: (() => void) | null = null;
-let aiCascadeRows: Array<{ checkbox: HTMLInputElement; level: number }> = [];
+let translationBundle: TranslationBundleResponse | undefined;
+let translationTargetLang = settings.translationTargetLang;
+let translationCacheKey = "";
+let translationCacheEtag: string | undefined;
+let translationLoadGeneration = 0;
+let translationCacheReady: Promise<void> = Promise.resolve();
+let translationEndpointAvailable = true;
+const collapsedTranslationParts = readCollapsedTranslationParts();
 let profileSwitchInProgress = false;
-let toastTimer: number | undefined;
 let updateCheckGeneration = 0;
 let sectionElementIndex = new Map<string, HTMLElement>();
 let contentSectionIds: string[] = [];
@@ -142,8 +153,17 @@ serverProfileSelect.addEventListener("change", () => {
 });
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== "local" || !hasServerProfileChange(changes)) return;
-  void reloadServerProfile();
+  if (areaName !== "local") return;
+  if (hasServerProfileChange(changes)) {
+    ++readerLoadGeneration;
+    stopReaderSubscription();
+    void reloadServerProfile();
+  } else if (changes.translationTargetLang) {
+    void getSettings().then(updated => {
+      translationTargetLang = updated.translationTargetLang;
+      syncReaderSubscription();
+    });
+  }
 });
 
 backButton.addEventListener("click", () => {
@@ -220,29 +240,17 @@ reparseButton.addEventListener("click", () => {
   }
 });
 
-contentOutput.addEventListener("mouseup", () => {
-  globalThis.setTimeout(() => {
-    const selection = globalThis.getSelection();
-    if (!selection || selection.isCollapsed || !selection.toString().trim()) {
-      removeAnnotationToolbar();
-      return;
-    }
-    const range = selection.getRangeAt(0);
-    const container = range.commonAncestorContainer;
-    const element = container instanceof Element ? container : container.parentElement;
-    const sectionEl = element?.closest("[data-section-id]") as HTMLElement | null;
-    if (!sectionEl) {
-      removeAnnotationToolbar();
-      return;
-    }
-    showAnnotationToolbar(selection, sectionEl);
-  }, 10);
+contentOutput.addEventListener("mouseup", (event) => {
+  if (!currentDocId || event.button !== 0) return;
+  const selection = captureAnnotationSelection(event);
+  if (selection) showAnnotationToolbar(selection);
 });
 
 contentOutput.addEventListener("click", (event) => {
   const target = event.target;
   if (!(target instanceof Element)) return;
-  if (target.closest(".annotation-popup, .summary-inline-popup, .summary-indicator, #annotation-toolbar")) return;
+  if (target.closest(".annotation-popup, #annotation-toolbar")) return;
+  if (target.closest(".section-translation")) return;
   const sectionElement = target.closest<HTMLElement>("[data-section-id]");
   const sectionId = sectionElement?.dataset.sectionId;
   if (!sectionId || outlineTargets.size === 0) return;
@@ -250,19 +258,29 @@ contentOutput.addEventListener("click", (event) => {
   setActiveOutlineTarget(nearestOutlineTarget(contentSectionIds, outlineTargets, sectionId));
 });
 
-document.addEventListener("click", (e) => {
-  const toolbar = document.getElementById("annotation-toolbar");
-  if (toolbar && !toolbar.contains(e.target as Node)) {
+// Dismiss before the next interaction. A click that finishes a selection or
+// cancels an editor can itself open a toolbar during its bubble phase.
+document.addEventListener("pointerdown", (event) => {
+  if (annotationToolbar && !annotationToolbar.element.contains(event.target as Node)) {
+    removeAnnotationToolbar();
+  }
+}, { capture: true });
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !event.defaultPrevented && annotationToolbar) {
+    event.preventDefault();
     removeAnnotationToolbar();
   }
 });
-
-aiSummarizeBtn.addEventListener("click", () => openAIDialog());
-aiCancelBtn.addEventListener("click", () => { void cancelCurrentTask(); });
-aiOverlay.addEventListener("click", closeAIDialog);
-aiSelectAllBtn.addEventListener("click", () => setAllCheckboxes(true));
-aiDeselectAllBtn.addEventListener("click", () => setAllCheckboxes(false));
-aiGenerateBtn.addEventListener("click", () => { void runAISummarize(); });
+document.addEventListener("selectionchange", () => {
+  if (!annotationToolbar || annotationToolbar.element.contains(document.activeElement)) return;
+  const selection = globalThis.getSelection();
+  const active = selection?.rangeCount ? selection.getRangeAt(0) : null;
+  const { range } = annotationToolbar.selection;
+  if (!active || active.collapsed || active.startContainer !== range.startContainer || active.startOffset !== range.startOffset ||
+      active.endContainer !== range.endContainer || active.endOffset !== range.endOffset) removeAnnotationToolbar();
+});
+globalThis.addEventListener("scroll", removeAnnotationToolbar, { capture: true, passive: true });
+globalThis.addEventListener("resize", removeAnnotationToolbar);
 
 globalThis.addEventListener("unload", () => {
   for (const url of objectUrls) {
@@ -277,11 +295,11 @@ async function switchServerProfile(profileId: string): Promise<void> {
   serverProfileSelect.disabled = true;
   try {
     await setActiveServerProfile(profileId);
-    await openKnowledgePage(itemsPagePath());
+    globalThis.location.replace(chrome.runtime.getURL(itemsPagePath()));
   } catch (error) {
     profileSwitchInProgress = false;
     renderServerProfileOptions(serverProfileSelect, settings);
-    showToast(error instanceof Error ? error.message : String(error), "danger");
+    feedback.show(error instanceof Error ? error.message : String(error), "danger");
   } finally {
     serverProfileSelect.disabled = false;
   }
@@ -295,7 +313,7 @@ async function reloadServerProfile(): Promise<void> {
     profileSwitchInProgress = false;
     return;
   }
-  await openKnowledgePage(itemsPagePath());
+  globalThis.location.replace(chrome.runtime.getURL(itemsPagePath()));
 }
 
 async function loadReader(): Promise<void> {
@@ -303,7 +321,6 @@ async function loadReader(): Promise<void> {
   readingProgressReady = false;
   showReaderPlaceholder("Loading document...");
   reparseButton.disabled = !itemId;
-  aiSummarizeBtn.disabled = true;
   exportButton.disabled = true;
   try {
     if (!itemId) {
@@ -323,42 +340,25 @@ async function loadReader(): Promise<void> {
 
     if (cachedItem) {
       currentMarkdown = cachedItem.markdown ?? "";
+      readerEtag = cachedItem.etag;
       const displayProgress = preferredProgress(cachedItem.bootstrap, cachedProgress);
       await applyReaderBootstrap(cachedItem.bootstrap, displayProgress, displayProgress?.sectionId ?? undefined);
       if (generation !== readerLoadGeneration) return;
-      if (cachedProgress?.dirty) {
-        pendingReadingProgress = { itemId, sectionId: cachedProgress.progress?.sectionId ?? null };
-        void syncPendingReadingProgress();
-      }
       showReaderCacheStatus("Showing saved copy · checking for updates…");
-      void revalidateReaderBootstrap(cachedItem, generation);
-      return;
+    } else {
+      showReaderCacheStatus("Connecting to library…");
     }
-
-    showReaderCacheStatus("Connecting to library…");
-    const response = await client.readerBootstrap(itemId);
-    if (generation !== readerLoadGeneration) return;
-    if (!response.data) throw new Error("Reader bootstrap returned no document data.");
-    currentMarkdown = "";
-    const progress = await getCachedProgress(currentProgressCacheKey);
-    const displayProgress = preferredProgress(response.data, progress);
-    await putCachedReaderItem({
-      key: currentReaderCacheKey,
-      bootstrap: response.data,
-      etag: response.etag,
-      cachedAt: Date.now(),
-      lastAccessedAt: Date.now()
-    });
-    if (!progress?.dirty) await cacheCleanProgress(response.data.item.readingProgress ?? null);
-    await applyReaderBootstrap(response.data, displayProgress, displayProgress?.sectionId ?? undefined);
-    if (generation !== readerLoadGeneration) return;
-    showReaderCacheStatus("");
-    if (progress?.dirty) {
-      pendingReadingProgress = { itemId, sectionId: progress.progress?.sectionId ?? null };
+    if (cachedProgress?.dirty) {
+      pendingReadingProgress = { itemId, sectionId: cachedProgress.progress?.sectionId ?? null };
       void syncPendingReadingProgress();
     }
+    await revalidateReaderBootstrap(generation, cachedItem?.etag);
   } catch (error) {
     if (generation !== readerLoadGeneration) return;
+    if (currentReaderBootstrap) {
+      showReaderCacheStatus("Offline · showing saved copy");
+      return;
+    }
     readingProgressReady = false;
     showReaderPlaceholder(error instanceof Error ? error.message : String(error));
     showReaderCacheStatus("Could not load this item.");
@@ -388,55 +388,69 @@ async function cacheCleanProgress(progress: ReadingProgressSnapshot | null): Pro
   });
 }
 
-async function revalidateReaderBootstrap(
-  cachedItem: NonNullable<Awaited<ReturnType<typeof getCachedReaderItem>>>,
-  generation: number
-): Promise<void> {
-  try {
-    const response = await client.readerBootstrap(currentItemId, cachedItem.etag);
-    if (generation !== readerLoadGeneration) return;
-    if (response.notModified) {
-      await putCachedReaderItem({
-        ...cachedItem,
-        cachedAt: Date.now(),
-        lastAccessedAt: Date.now(),
-        etag: response.etag ?? cachedItem.etag
-      });
-      showReaderCacheStatus("");
-      return;
-    }
-    if (!response.data) return;
-    const localProgress = await getCachedProgress(currentProgressCacheKey);
-    const progress = preferredProgress(response.data, localProgress);
-    const nextDocId = response.data.documentId ?? response.data.document?.doc_id ?? "";
-    const markdown = nextDocId === (cachedItem.bootstrap.documentId ?? cachedItem.bootstrap.document?.doc_id)
-      ? cachedItem.markdown
-      : undefined;
-    const previousDocId = currentDocId;
-    const previousScrollTop = readerUserInteracted ? globalThis.scrollY : undefined;
-    await putCachedReaderItem({
-      key: currentReaderCacheKey,
-      bootstrap: response.data,
-      etag: response.etag,
-      markdown,
-      cachedAt: Date.now(),
-      lastAccessedAt: Date.now()
-    });
-    if (!localProgress?.dirty) await cacheCleanProgress(response.data.item.readingProgress ?? null);
-    const restoreSection = readerUserInteracted
-      ? currentVisibleSectionId() ?? lastLocalReadingSectionId ?? undefined
-      : progress?.sectionId ?? undefined;
-    currentMarkdown = markdown ?? "";
-    await applyReaderBootstrap(response.data, progress, restoreSection);
-    if (previousScrollTop !== undefined && previousDocId === nextDocId) {
-      globalThis.scrollTo({ top: previousScrollTop, behavior: "instant" });
-    }
-    if (generation === readerLoadGeneration) showReaderCacheStatus("");
-  } catch (error) {
-    if (generation !== readerLoadGeneration) return;
-    console.warn("[Reader] background refresh failed", error);
-    showReaderCacheStatus("Offline · showing saved copy");
+function persistReaderSnapshot(): Promise<void> {
+  if (!currentReaderBootstrap) return Promise.resolve();
+  return putCachedReaderItem({
+    key: currentReaderCacheKey, bootstrap: currentReaderBootstrap, etag: readerEtag,
+    markdown: currentMarkdown || undefined, cachedAt: Date.now(), lastAccessedAt: Date.now()
+  });
+}
+
+async function revalidateReaderBootstrap(generation: number, etag?: string, signal?: AbortSignal): Promise<void> {
+  const sequence = ++snapshotSequence;
+  const current = () => generation === readerLoadGeneration && !signal?.aborted;
+  const response = await client.readerBootstrap(currentItemId, etag, signal).catch(error => {
+    if (!current()) return;
+    if (!(error instanceof Error && error.message.startsWith("404") && error.message.includes("item_not_found"))) throw error;
+    stopReaderSubscription();
+    currentDocument = currentReaderBootstrap = currentItem = undefined;
+    currentDocId = currentMarkdown = "";
+    readingProgressReady = false;
+    activeAnnotationEditorClose?.("cancel");
+    applyAnnotations([]);
+    outlineOutput.replaceChildren();
+    reparseButton.disabled = exportButton.disabled = true;
+    showReaderPlaceholder("This item was removed from the library.");
+    showReaderCacheStatus("");
+    void deleteCachedReaderItem(currentReaderCacheKey);
+  });
+  if (!current() || !response) return;
+  if (response.notModified) {
+    hasLiveAnnotations = true;
+    showReaderCacheStatus("");
+    return;
   }
+  const bootstrap = response.data;
+  if (!bootstrap) throw new Error("Reader bootstrap returned no document data.");
+  const localProgress = await getCachedProgress(currentProgressCacheKey);
+  if (!current()) return;
+  const progress = preferredProgress(bootstrap, localProgress);
+  const nextDocId = bootstrap.documentId ?? bootstrap.document?.doc_id ?? "";
+  const previousDocId = currentDocId;
+  const previousScrollTop = readerUserInteracted && previousDocId === nextDocId ? globalThis.scrollY : undefined;
+  const restoreSection = readerUserInteracted ? currentVisibleSectionId() ?? lastLocalReadingSectionId : progress?.sectionId;
+  readerEtag = response.etag;
+  if (sequence < appliedAnnotationSequence && previousDocId === nextDocId && currentReaderBootstrap) {
+    bootstrap.annotations = currentReaderBootstrap.annotations;
+    readerEtag = undefined;
+  } else {
+    appliedAnnotationSequence = sequence;
+  }
+  if (previousDocId !== nextDocId) currentMarkdown = "";
+  if (!localProgress?.dirty) void cacheCleanProgress(bootstrap.item.readingProgress ?? null);
+  const render = applyReaderBootstrap(bootstrap, progress, restoreSection ?? undefined);
+  await Promise.all([render, persistReaderSnapshot()]);
+  if (generation !== readerLoadGeneration) return;
+  hasLiveAnnotations = true;
+  if (previousScrollTop !== undefined) globalThis.scrollTo({ top: previousScrollTop, behavior: "instant" });
+  showReaderCacheStatus("");
+}
+
+function reloadActiveDocument(signal?: AbortSignal): Promise<void> {
+  if (documentReload) return documentReload;
+  const request = revalidateReaderBootstrap(++readerLoadGeneration, undefined, signal);
+  documentReload = request;
+  return request.finally(() => { if (documentReload === request) documentReload = undefined; });
 }
 
 async function applyReaderBootstrap(
@@ -444,12 +458,16 @@ async function applyReaderBootstrap(
   displayProgress: ReadingProgressSnapshot | null,
   restoreSectionId?: string
 ): Promise<void> {
+  const generation = readerLoadGeneration;
+  const previousDocId = currentDocId;
   currentReaderBootstrap = bootstrap;
   currentItem = bootstrap.item;
   currentItemId = bootstrap.item.itemId;
   currentRawdoc = bootstrap.rawdoc;
   currentDocument = bootstrap.document;
   currentDocId = bootstrap.documentId ?? bootstrap.document?.doc_id ?? "";
+  if (previousDocId && previousDocId !== currentDocId) activeAnnotationEditorClose?.("cancel");
+  syncReaderSubscription();
   collectionIdsForCurrentItem = bootstrap.collectionIds ?? [];
   currentItem.readingProgress = displayProgress;
   lastPersistedReadingSectionId = bootstrap.item.readingProgress?.sectionId ?? null;
@@ -466,19 +484,22 @@ async function applyReaderBootstrap(
     renderMetadata(currentItem, undefined, currentRawdoc);
     showReaderPlaceholder("This item has no parsed document yet. Reparse it from this page or the item list.");
     exportButton.disabled = true;
-    aiSummarizeBtn.disabled = true;
+    translationBundle = undefined;
     if (bootstrap.outline) renderOutline(bootstrap.outline);
-    currentAnnotations = [];
+    else outlineOutput.replaceChildren();
+    readingProgressReady = false;
+    applyAnnotations([]);
     return;
   }
 
   renderMetadata(currentItem, currentDocument, currentRawdoc);
   await renderReaderDocument(currentDocument, restoreSectionId);
+  if (generation !== readerLoadGeneration) return;
   if (bootstrap.outline) renderOutline(bootstrap.outline);
   else outlineOutput.replaceChildren(documentCreate("span", "No outline available"));
-  applyAnnotations(bootstrap.annotations ?? []);
+  applyAnnotations(currentReaderBootstrap?.annotations ?? []);
   exportButton.disabled = false;
-  aiSummarizeBtn.disabled = false;
+  applyTranslations();
   void loadCollectionContext(collectionIdsForCurrentItem);
 }
 
@@ -496,6 +517,7 @@ function showReaderCacheStatus(message: string): void {
 }
 
 async function renderReaderDocument(documentModel: KnowledgeDocument, restoreSectionId?: string): Promise<void> {
+  const generation = readerLoadGeneration;
   readingProgressReady = false;
   if (readingProgressTimer !== undefined) {
     globalThis.clearTimeout(readingProgressTimer);
@@ -517,6 +539,7 @@ async function renderReaderDocument(documentModel: KnowledgeDocument, restoreSec
     registerObjectUrl: (url) => objectUrls.add(url),
     onDiagnostic: (diagnostic) => console.warn("[Reader] section diagnostic", diagnostic)
   });
+  if (generation !== readerLoadGeneration) return;
   currentDocId = documentModel.doc_id;
   sectionElementIndex = buildSectionElementIndex(contentOutput);
   contentSectionIds = collectSectionIds(contentOutput);
@@ -534,6 +557,7 @@ async function renderReaderDocument(documentModel: KnowledgeDocument, restoreSec
   }
 
   await new Promise<void>((resolve) => globalThis.requestAnimationFrame(() => resolve()));
+  if (generation !== readerLoadGeneration) return;
   const targetTop = target.getBoundingClientRect().top + globalThis.scrollY - 140;
   globalThis.scrollTo({ top: Math.max(0, targetTop), behavior: "instant" });
   if (restoreSectionId !== lastPersistedReadingSectionId) {
@@ -675,7 +699,7 @@ async function syncPendingReadingProgress(): Promise<void> {
               globalThis.scrollTo({ top: Math.max(0, targetTop), behavior: "instant" });
             } else {
               globalThis.scrollTo({ top: 0, behavior: "instant" });
-              showToast("The server reading position is not in this document.", "warning");
+              feedback.show("The server reading position is not in this document.", "warning");
             }
           } else {
             globalThis.scrollTo({ top: 0, behavior: "instant" });
@@ -715,84 +739,51 @@ function applyReadingProgressSnapshot(itemId: string, progress: ReadingProgressS
 }
 
 async function reparseCurrentItem(value: string): Promise<void> {
-  const sectionToRestore = currentVisibleSectionId() ?? lastPersistedReadingSectionId;
   reparseButton.disabled = true;
-  aiSummarizeBtn.disabled = true;
-  showToast("Reparsing item...", "neutral", null);
+  feedback.show("Reparsing item...", "neutral", null);
   try {
     const result = await client.reparseItem(value);
-    currentItem = result.knowledgeItem;
-    currentRawdoc = result.rawdoc;
-    currentDocument = result.document;
-    currentMarkdown = result.markdown;
-    reparseButton.textContent = isGitHubRawdoc(currentRawdoc) ? "Refresh" : "Reparse";
-    renderMetadata(currentItem, currentDocument, currentRawdoc);
-    const readingProgress = currentItem.readingProgress ?? null;
-    lastPersistedReadingSectionId = readingProgress?.sectionId ?? null;
-    readingProgressRevision = readingProgress?.revision ?? 0;
-    await renderReaderDocument(currentDocument, sectionToRestore ?? undefined);
-    await loadAndRenderOutline(currentDocId);
-    exportButton.disabled = false;
-
-    aiSummarizeBtn.disabled = false;
-    await loadAndApplyAnnotations();
+    await reloadActiveDocument();
     const warnings = (result as unknown as Record<string, unknown>).annotationWarnings as
       | { orphanedCount: number; orphanedAnnotations: Array<{ annotation_id: string; type: string; section_id: string; text_ref?: string; label?: string }> }
       | undefined;
     if (warnings?.orphanedCount) {
       showAnnotationOrphanWarning(warnings);
     }
-    showToast("Item reparsed.", "success");
-    await loadCollectionContext(collectionIdsForCurrentItem);
+    feedback.show("Item reparsed.", "success");
   } catch (error) {
-    showToast(error instanceof Error ? error.message : String(error), "danger");
+    feedback.show(error instanceof Error ? error.message : String(error), "danger");
   } finally {
     reparseButton.disabled = false;
-  }
+    }
 }
 
 async function refreshCurrentItem(value: string): Promise<void> {
   updateCheckGeneration += 1;
   reparseButton.disabled = true;
-  aiSummarizeBtn.disabled = true;
-  showToast("Checking GitHub for updates...", "neutral", null);
+  feedback.show("Checking GitHub for updates...", "neutral", null);
   try {
     const result = await client.refreshItem(value);
     if (result.status === "up_to_date") {
       setRefreshUpdateAvailable(false);
-      showToast(`GitHub Markdown is already up to date${result.commitSha ? ` (${result.commitSha.slice(0, 8)})` : ""}.`, "neutral");
+      feedback.show(`GitHub Markdown is already up to date${result.commitSha ? ` (${result.commitSha.slice(0, 8)})` : ""}.`, "neutral");
       return;
     }
     if (result.status === "remote_deleted") {
       setRefreshUpdateAvailable(false);
-      showToast("The GitHub Markdown file was deleted remotely. The local copy is kept.", "warning");
+      feedback.show("The GitHub Markdown file was deleted remotely. The local copy is kept.", "warning");
       return;
     }
     if (!result.knowledgeItem || !result.document) {
       throw new Error("GitHub refresh returned no updated document");
     }
-    const sectionToRestore = currentVisibleSectionId() ?? lastPersistedReadingSectionId;
-    currentItem = result.knowledgeItem;
-    currentRawdoc = result.rawdoc;
-    currentDocument = result.document;
-    currentMarkdown = result.markdown ?? currentMarkdown;
-    setRefreshUpdateAvailable(false);
-    renderMetadata(currentItem, currentDocument, currentRawdoc);
-    const readingProgress = currentItem.readingProgress ?? null;
-    lastPersistedReadingSectionId = readingProgress?.sectionId ?? null;
-    readingProgressRevision = readingProgress?.revision ?? 0;
-    await renderReaderDocument(currentDocument, sectionToRestore ?? undefined);
-    await loadAndRenderOutline(currentDocId);
-    exportButton.disabled = !currentDocument;
-    aiSummarizeBtn.disabled = false;
-    await loadAndApplyAnnotations();
-    showToast(`GitHub Markdown refreshed${result.commitSha ? ` to ${result.commitSha.slice(0, 8)}` : ""}.`, "success");
-    await loadCollectionContext(collectionIdsForCurrentItem);
+    await reloadActiveDocument();
+    feedback.show(`GitHub Markdown refreshed${result.commitSha ? ` to ${result.commitSha.slice(0, 8)}` : ""}.`, "success");
   } catch (error) {
-    showToast(error instanceof Error ? error.message : String(error), "danger");
+    feedback.show(error instanceof Error ? error.message : String(error), "danger");
   } finally {
     reparseButton.disabled = false;
-  }
+    }
 }
 
 async function checkGitHubUpdateAvailability(value: string, expectedRawdoc: RawDoc): Promise<void> {
@@ -1088,73 +1079,9 @@ function renderOutline(outline: DocumentOutlineResult): void {
   syncOutlineToReadingPosition();
 }
 
-async function loadAndRenderOutline(docId: string): Promise<void> {
-  try {
-    renderOutline(await client.documentOutline(docId));
-  } catch (error) {
-    outlineOutput.replaceChildren(documentCreate(
-      "span",
-      `Could not load outline: ${error instanceof Error ? error.message : String(error)}`
-    ));
-  }
-}
-
 function showReaderPlaceholder(message: string): void {
   contentOutput.replaceChildren(messageNode(message));
   outlineOutput.replaceChildren();
-}
-
-function showToast(
-  message: string,
-  tone: "neutral" | "success" | "warning" | "danger" = "neutral",
-  timeoutMs?: number | null,
-  action?: { label: string; onClick: () => void }
-): void {
-  window.clearTimeout(toastTimer);
-  toastOutput.replaceChildren();
-  const messageNodeEl = document.createElement("span");
-  messageNodeEl.className = "reader-toast-message";
-  messageNodeEl.textContent = message;
-  toastOutput.append(messageNodeEl);
-  if (action) {
-    const actionButton = document.createElement("button");
-    actionButton.type = "button";
-    actionButton.className = "reader-toast-action";
-    actionButton.textContent = action.label;
-    actionButton.addEventListener("click", (event) => {
-      event.stopPropagation();
-      hideToast();
-      action.onClick();
-    });
-    toastOutput.append(actionButton);
-  }
-  toastOutput.dataset.tone = tone;
-  if (action) {
-    toastOutput.dataset.action = "true";
-  } else {
-    delete toastOutput.dataset.action;
-  }
-  toastOutput.setAttribute("role", tone === "danger" ? "alert" : "status");
-  toastOutput.setAttribute("aria-live", tone === "danger" ? "assertive" : "polite");
-  toastOutput.hidden = false;
-
-  const resolvedTimeout = timeoutMs === undefined
-    ? (action || tone === "danger" ? 6000 : 3500)
-    : timeoutMs;
-  if (resolvedTimeout === null) {
-    toastTimer = undefined;
-    return;
-  }
-  toastTimer = window.setTimeout(() => {
-    toastOutput.hidden = true;
-    toastTimer = undefined;
-  }, resolvedTimeout);
-}
-
-function hideToast(): void {
-  window.clearTimeout(toastTimer);
-  toastTimer = undefined;
-  toastOutput.hidden = true;
 }
 
 function messageNode(message: string): HTMLElement {
@@ -1183,14 +1110,81 @@ function mustGet<T extends HTMLElement>(id: string): T {
   return element as T;
 }
 
-async function loadAndApplyAnnotations(): Promise<void> {
-  if (!currentDocId) return;
+function stopReaderSubscription(): void {
+  stopSubscription?.();
+  stopSubscription = undefined;
+  subscriptionKey = "";
+  hasLiveAnnotations = false;
+  hasLiveTranslation = false;
+  feedback.resetScope();
+  ++translationLoadGeneration;
+  translationBundle = undefined;
+  translationCacheEtag = undefined;
+  removeTranslationsFromContent();
+}
+
+function syncReaderSubscription(): void {
+  const key = currentDocument
+    ? JSON.stringify([currentReaderCacheScope, currentItemId, currentDocId, translationTargetLang]) : "";
+  if (key === subscriptionKey) return;
+  stopReaderSubscription();
+  if (!key) return;
+  subscriptionKey = key;
+  translationEndpointAvailable = true;
+  translationCacheKey = getReaderTranslationCacheKey(currentReaderCacheScope, currentItemId, translationTargetLang);
+  translationCacheReady = restoreCachedTranslation(translationLoadGeneration);
+  stopSubscription = subscribeToChanges({
+    settings, category, docId: currentDocId, targetLang: translationTargetLang,
+    refresh: {
+      annotations: (_, signal) => refreshReaderAnnotations(signal),
+      translations: (_, signal) => refreshReaderTranslation(signal)
+    },
+    onReady: topics => {
+      translationEndpointAvailable = topics.has("translations");
+      if (!translationEndpointAvailable) {
+        ++translationLoadGeneration;
+        const previous = translationBundle;
+        translationBundle = undefined;
+        translationCacheEtag = undefined;
+        applyTranslations();
+        if (hasLiveTranslation && previous) feedback.record(translationSnapshot(previous), new Map());
+        hasLiveTranslation = true;
+      }
+    }
+  });
+}
+
+async function refreshReaderAnnotations(signal?: AbortSignal): Promise<void> {
+  const sequence = ++snapshotSequence;
+  const key = subscriptionKey;
+  const result = await client.itemAnnotations(currentItemId, signal).catch(error => {
+    if (error instanceof Error && error.message.startsWith("404") && error.message.includes("item_not_found")) return null;
+    throw error;
+  });
+  if (signal?.aborted || key !== subscriptionKey || sequence < appliedAnnotationSequence) return;
+  if (!result || result.doc_id !== currentDocId) return reloadActiveDocument(signal);
+  appliedAnnotationSequence = sequence;
+  if (!currentReaderBootstrap) return;
+  const announce = hasLiveAnnotations;
+  hasLiveAnnotations = true;
+  if (JSON.stringify(currentReaderBootstrap.annotations) === JSON.stringify(result.annotations)) return;
+  const previous = currentAnnotations;
+  currentReaderBootstrap = { ...currentReaderBootstrap, annotations: result.annotations };
+  readerEtag = undefined;
+  applyAnnotations(result.annotations);
+  if (announce) feedback.record(annotationSnapshot(previous), annotationSnapshot(currentAnnotations));
+  await persistReaderSnapshot();
+}
+
+function saveReaderAnnotation(annotation: Annotation, expectedUpdatedAt?: string) {
+  return feedback.localWrite([annotation], () => client.saveItemAnnotation(currentItemId, annotation, expectedUpdatedAt));
+}
+
+async function readAfterAnnotationWrite(): Promise<void> {
   try {
-    const result = await client.itemAnnotations(currentItemId);
-    applyAnnotations(result.annotations);
+    await refreshReaderAnnotations();
   } catch {
-    currentAnnotations = [];
-    readerAnnotationCountOutput.textContent = "0";
+    showReaderCacheStatus("Could not refresh annotations · showing the last copy");
   }
 }
 
@@ -1198,255 +1192,172 @@ function applyAnnotations(annotations: Annotation[]): void {
   currentAnnotations = annotations.filter((annotation) => !annotation.orphaned);
   readerAnnotationCountOutput.textContent = String(currentAnnotations.length);
   applyHighlightOverlays(contentOutput, currentAnnotations);
-  applySummaryIndicators();
   renderAnnotationSidebar();
+  checkAnnotationEditor?.();
 }
 
-function openAIDialog(): void {
-  aiDialog.hidden = false;
-  aiOverlay.hidden = false;
-  aiCancelBtn.disabled = true;
-
-  if (aiTaskId) {
-    aiProgress.hidden = false;
-    aiCancelBtn.disabled = false;
-    aiGenerateBtn.disabled = true;
-    resumeTaskPolling(aiTaskId);
-    return;
-  }
-
-  aiGenerateBtn.disabled = false;
-  aiProgress.hidden = true;
-  populateHeadingList();
-}
-
-function closeAIDialog(): void {
-  if (aiPollCleanup) {
-    aiPollCleanup();
-    aiPollCleanup = null;
-  }
-  aiAbortController = null;
-  aiDialog.hidden = true;
-  aiOverlay.hidden = true;
-}
-
-function setAllCheckboxes(checked: boolean): void {
-  if (aiCascadeRows.length === 0) return;
-  if (!checked) {
-    for (const row of aiCascadeRows) {
-      row.checkbox.checked = false;
-    }
-    return;
-  }
-
-  const rootLevel = aiCascadeRows.some((r) => r.level === 1)
-    ? 1
-    : Math.min(...aiCascadeRows.map((r) => r.level));
-  for (const row of aiCascadeRows) {
-    row.checkbox.checked = row.level === rootLevel;
-  }
-  for (const row of aiCascadeRows) {
-    if (row.level === rootLevel) {
-      cascadeCheck(row.checkbox, aiCascadeRows);
-    }
-  }
-}
-
-function populateHeadingList(): void {
-  aiHeadingList.replaceChildren();
-  const headings = Array.from(contentOutput.querySelectorAll<HTMLHeadingElement>("h1, h2, h3"));
-  if (headings.length === 0) {
-    aiHeadingList.append(documentCreate("span", "No headings found in this document."));
-    aiGenerateBtn.disabled = true;
-    return;
-  }
-  aiGenerateBtn.disabled = false;
-  const existingSummaryIds = new Set(
-    currentAnnotations.filter((a) => a.type === "summary").map((a) => a.section_id)
-  );
-
-  const skipLabels = /^(序|序言|前言|目录|参考文献|致谢|后记|附录|版权|书评|本书所获赞誉)$/;
-
-  const rows: Array<{ checkbox: HTMLInputElement; level: number }> = [];
-  for (const h of headings) {
-    const sectionId = h.dataset.sectionId;
-    if (!sectionId) continue;
-    const level = parseInt(h.tagName[1], 10);
-    const label = h.textContent?.trim() ?? "";
-    const isGeneric = skipLabels.test(label);
-    const row = document.createElement("label");
-    row.className = `ai-heading-item level-${level}`;
-    if (existingSummaryIds.has(sectionId)) {
-      row.classList.add("has-summary");
-    }
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.value = sectionId;
-    checkbox.dataset.level = String(level);
-    checkbox.checked = level <= 2 && !existingSummaryIds.has(sectionId) && !isGeneric;
-    checkbox.addEventListener("change", () => cascadeCheck(checkbox, aiCascadeRows));
-    row.append(checkbox, label.slice(0, 60));
-    aiHeadingList.append(row);
-    rows.push({ checkbox, level });
-  }
-  aiCascadeRows = rows;
-  const normalized = normalizeHeadingSelections(rows.map((row) => ({
-    level: row.level,
-    checked: row.checkbox.checked
-  })));
-  for (let i = 0; i < aiCascadeRows.length; i++) {
-    aiCascadeRows[i].checkbox.checked = normalized[i].checked;
-  }
-}
-
-function cascadeCheck(changed: HTMLInputElement, rows: Array<{ checkbox: HTMLInputElement; level: number }>): void {
-  const changedIdx = rows.findIndex((r) => r.checkbox === changed);
-  if (changedIdx === -1) return;
-  const next = applyCascadeSelection(
-    rows.map((row) => ({
-      level: row.level,
-      checked: row.checkbox.checked
-    })),
-    changedIdx
-  );
-  for (let i = 0; i < rows.length; i++) {
-    rows[i].checkbox.checked = next[i].checked;
-  }
-}
-
-async function runAISummarize(): Promise<void> {
-  const checked = Array.from(
-    aiHeadingList.querySelectorAll<HTMLInputElement>("input[type=checkbox]:checked")
-  );
-  if (checked.length === 0) return;
-  const sectionIds = checked.map((c) => c.value);
-
-  aiGenerateBtn.disabled = true;
-  startTaskPolling(sectionIds);
-}
-
-async function startTaskPolling(sectionIds: string[]): Promise<void> {
-  aiProgress.hidden = false;
-  aiProgressBar.value = 0;
-  aiProgressText.textContent = "Creating task...";
-  aiCancelBtn.disabled = false;
-
+function readCollapsedTranslationParts(): Set<string> {
   try {
-    const task = await client.createItemAITask(currentItemId, {
-      types: ["summary"],
-      section_ids: sectionIds,
-      force: false,
-    });
-
-    aiTaskId = task.task_id;
-    beginPolling(task.task_id);
-  } catch (error) {
-    aiProgressText.textContent = `Error: ${error instanceof Error ? error.message : String(error)}`;
-    aiGenerateBtn.disabled = false;
-    aiCancelBtn.disabled = true;
+    const raw = globalThis.localStorage.getItem("ks:translation-collapsed");
+    const value = raw ? JSON.parse(raw) as unknown : [];
+    return new Set(Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : []);
+  } catch {
+    return new Set();
   }
 }
 
-async function resumeTaskPolling(taskId: string): Promise<void> {
-  aiProgress.hidden = false;
-  aiProgressText.textContent = "Resuming...";
-  aiGenerateBtn.disabled = true;
+function rememberTranslationCollapsed(partId: string, collapsed: boolean): void {
+  if (collapsed) collapsedTranslationParts.add(partId);
+  else collapsedTranslationParts.delete(partId);
   try {
-    const state = await client.getTask(taskId);
-    if (state.status === "done" || state.status === "cancelled") {
-      aiTaskId = null;
-      aiProgress.hidden = true;
-      aiGenerateBtn.disabled = false;
-      aiCancelBtn.disabled = true;
-      await loadAndApplyAnnotations();
-      populateHeadingList();
+    globalThis.localStorage.setItem("ks:translation-collapsed", JSON.stringify([...collapsedTranslationParts]));
+  } catch {
+    // Collapse state is a local convenience only.
+  }
+}
+
+function translationLanguageLabel(targetLang: string): string {
+  const labels: Record<string, string> = {
+    "zh-cn": "中文",
+    "zh-tw": "繁體中文",
+    ja: "日本語",
+    en: "English"
+  };
+  return labels[targetLang.toLowerCase()] ?? targetLang;
+}
+
+async function restoreCachedTranslation(generation: number): Promise<void> {
+  const cached = await getCachedTranslation(translationCacheKey);
+  if (generation !== translationLoadGeneration || !cached || cached.docId !== currentDocId) return;
+  if (!cached.bundle.parts.every(part => typeof part.sourceChars === "number")) return;
+  translationBundle = cached.bundle;
+  translationCacheEtag = cached.etag;
+  applyTranslations();
+}
+
+async function refreshReaderTranslation(signal: AbortSignal): Promise<void> {
+  await translationCacheReady;
+  if (signal.aborted || !translationEndpointAvailable) return;
+  const generation = ++translationLoadGeneration;
+  const current = () => !signal.aborted && generation === translationLoadGeneration;
+  try {
+    const response = await client.itemTranslations(currentItemId, translationTargetLang, translationCacheEtag, signal);
+    if (!current()) return;
+    if (response.notModified) {
+      hasLiveTranslation = true;
       return;
     }
-    aiCancelBtn.disabled = false;
-    beginPolling(taskId);
-  } catch {
-    aiTaskId = null;
-    aiProgress.hidden = true;
-    aiGenerateBtn.disabled = false;
-    aiCancelBtn.disabled = true;
+    const bundle = response.data;
+    if (!bundle) throw new Error("Missing translation bundle.");
+    if (bundle.docId !== currentDocId) return reloadActiveDocument(signal);
+    if (bundle.targetLang.toLowerCase() !== translationTargetLang.toLowerCase()) return;
+    const previous = translationBundle;
+    translationBundle = bundle;
+    translationCacheEtag = response.etag;
+    applyTranslations();
+    if (hasLiveTranslation) feedback.record(translationSnapshot(previous), translationSnapshot(bundle));
+    hasLiveTranslation = true;
+    showReaderCacheStatus("");
+    await putCachedTranslation({
+      key: translationCacheKey, docId: bundle.docId, targetLang: bundle.targetLang,
+      etag: response.etag, bundle, cachedAt: Date.now(), lastAccessedAt: Date.now()
+    });
+  } catch (error) {
+    if (!current()) return;
+    if (error instanceof Error && error.message.startsWith("404")) {
+      if (error.message.includes("no_document")) return reloadActiveDocument(signal);
+      translationEndpointAvailable = false;
+      translationBundle = undefined;
+      translationCacheEtag = undefined;
+      applyTranslations();
+      return;
+    }
+    showReaderCacheStatus(translationBundle ? "Offline · 已缓存译文" : "Offline · 译文未缓存");
+    throw error;
   }
 }
 
-function beginPolling(taskId: string): void {
-  // Fetch initial state immediately
-  void client.getTask(taskId).then((state) => {
-    updateProgressFromState(state);
-    updateHeadingStatus(state);
-  });
-
-  const pollInterval = globalThis.setInterval(async () => {
-    try {
-      const state = await client.getTask(taskId);
-      updateProgressFromState(state);
-      updateHeadingStatus(state);
-
-      if (state.status === "done" || state.status === "cancelled") {
-        globalThis.clearInterval(pollInterval);
-        aiTaskId = null;
-        aiPollCleanup = null;
-        aiGenerateBtn.disabled = false;
-        aiCancelBtn.disabled = true;
-        await loadAndApplyAnnotations();
-        populateHeadingList();
-      }
-    } catch {
-      // polling error, ignore
-    }
-  }, 3000);
-
-  const cleanup = () => { globalThis.clearInterval(pollInterval); };
-  aiPollCleanup = cleanup;
-}
-
-function updateProgressFromState(state: import("./types.js").TaskState): void {
-  aiProgressBar.max = state.total;
-  aiProgressBar.value = state.completed + state.skipped + state.failed;
-  aiProgressText.textContent = state.status === "running" && state.current_heading_text
-    ? `${state.current_heading_text.slice(0, 30)}... (${state.completed + state.skipped} / ${state.total})`
-    : `${state.status}: ${state.completed + state.skipped} / ${state.total}`;
-}
-
-async function cancelCurrentTask(): Promise<void> {
-  const taskId = aiTaskId;
-  if (!taskId) return;
-  aiCancelBtn.disabled = true;
-  aiProgressText.textContent = "Cancelling...";
-  try {
-    await client.cancelTask(taskId);
-  } catch { /* ignore */ }
-  aiTaskId = null;
-  aiPollCleanup = null;
-  aiProgress.hidden = true;
-  aiGenerateBtn.disabled = false;
-}
-
-function updateHeadingStatus(state: import("./types.js").TaskState): void {
-  const boxes = Array.from(aiHeadingList.querySelectorAll<HTMLInputElement>("input[type=checkbox]"));
-  for (const box of boxes) {
-    const sid = box.value;
-    const label = box.parentElement;
-    if (!label) continue;
-    // Remove old status
-    const oldStatus = label.querySelector(".heading-status");
-    if (oldStatus) oldStatus.remove();
-
-    let statusText = "";
-    if (state.completed_section_ids.includes(sid)) statusText = " ✅";
-    else if (state.failed_section_ids.includes(sid)) statusText = " ⚠️";
-    else if (sid === state.current_section_id) statusText = " 🔄";
-
-    if (statusText) {
-      const span = document.createElement("span");
-      span.className = "heading-status";
-      span.textContent = statusText;
-      label.append(span);
-    }
+function removeTranslationsFromContent(): void {
+  for (const element of Array.from(contentOutput.querySelectorAll(".section-translation"))) {
+    element.remove();
   }
+}
+
+function groupToTranslationPart(group: TranslationDisplayGroup): TranslationBundlePart {
+  const first = group.parts[0];
+  const last = group.parts[group.parts.length - 1];
+  const blocks = group.parts.flatMap((part) => part.content?.blocks ?? []);
+  return {
+    partId: group.key,
+    partIndex: first.partIndex,
+    scopeSectionId: first.scopeSectionId,
+    startSectionId: first.startSectionId,
+    endSectionId: last.endSectionId,
+    startSectionIndex: first.startSectionIndex,
+    endSectionIndex: last.endSectionIndex,
+    sectionIds: group.parts.flatMap((part) => part.sectionIds),
+    sourceHash: first.sourceHash,
+    sourceChars: group.sourceChars,
+    status: group.parts.some((part) => part.status === "stale") ? "stale" : "done",
+    origin: group.parts.some((part) => part.origin === "human") ? "human" : "ai",
+    content: { v: 1, blocks },
+    error: null,
+    updatedAt: last.updatedAt
+  };
+}
+
+function applyTranslations(): void {
+  const sectionId = currentVisibleSectionId();
+  const candidate = sectionId ? sectionElementIndex.get(sectionId) : undefined;
+  const bounds = candidate?.getBoundingClientRect();
+  const anchor = bounds && bounds.bottom > 0 && bounds.top < innerHeight ? candidate
+    : Array.from(sectionElementIndex.values()).find(el => el.getBoundingClientRect().bottom > 0);
+  const previousTop = anchor?.getBoundingClientRect().top;
+  removeTranslationsFromContent();
+  if (translationBundle) renderTranslationGroups(translationBundle);
+  if (anchor && previousTop !== undefined && globalThis.scrollY > 0) {
+    const offset = anchor.getBoundingClientRect().top - previousTop;
+    if (offset) globalThis.scrollBy({ top: offset, behavior: "instant" });
+  }
+}
+
+function renderTranslationGroups(bundle: TranslationBundleResponse): void {
+  for (const group of groupTranslationParts(bundle.parts)) {
+    const anchor = findSourceAnchor(group.anchorSectionId, group.anchorSectionIndex);
+    if (!anchor) continue;
+    const part = groupToTranslationPart(group);
+    const element = renderTranslationPart(part, bundle.targetLang, {
+      languageLabel: translationLanguageLabel(bundle.targetLang),
+      collapsed: collapsedTranslationParts.has(group.key),
+      onToggle: (collapsed) => rememberTranslationCollapsed(group.key, collapsed)
+    });
+    if (bundle.plan.stale || group.parts.some((entry) => entry.status === "stale")) {
+      element.classList.add("is-stale");
+    }
+    anchor.insertAdjacentElement("afterend", element);
+  }
+}
+
+function findSourceAnchor(sectionId: string, sectionIndex?: number): Element | null {
+  if (sectionId.startsWith("idx:")) {
+    const index = sectionId.slice(4);
+    const elements = Array.from(contentOutput.querySelectorAll(`[data-section-index="${cssEscape(index)}"]`))
+      .filter((element) => !element.closest(".section-translation"));
+    return elements[elements.length - 1] ?? null;
+  }
+  const elements = Array.from(contentOutput.querySelectorAll(`[data-section-id="${cssEscape(sectionId)}"]`))
+    .filter((element) => !element.closest(".section-translation"));
+  if (elements.length > 0) return elements[elements.length - 1];
+  if (sectionIndex != null) {
+    const elements = Array.from(contentOutput.querySelectorAll(`[data-section-index="${sectionIndex}"]`))
+      .filter((element) => !element.closest(".section-translation"));
+    return elements[elements.length - 1] ?? null;
+  }
+  return null;
+}
+
+function cssEscape(value: string): string {
+  return globalThis.CSS?.escape ? globalThis.CSS.escape(value) : value.replace(/["\\]/g, "\\$&");
 }
 
 function applyHighlightOverlays(container: HTMLElement, annotations: Annotation[]): void {
@@ -1455,7 +1366,8 @@ function applyHighlightOverlays(container: HTMLElement, annotations: Annotation[
     if (anno.type !== "highlight" && anno.type !== "note" && anno.type !== "todo") continue;
     const textRef = annotationTextRef(anno);
     if (!textRef) continue;
-    const elements = Array.from(container.querySelectorAll(`[data-section-id="${anno.section_id}"]`));
+    const elements = Array.from(container.querySelectorAll(`[data-section-id="${anno.section_id}"]`))
+      .filter((element) => !element.closest(".section-translation"));
     for (const element of elements) {
       const applied = wrapTextInSection(element as HTMLElement, textRef, anno);
       if (applied) break;
@@ -1571,7 +1483,7 @@ function wrapTextInElement(
   if (color) mark.style.setProperty("--annotation-highlight-color", color);
   mark.addEventListener("click", (e) => {
     e.stopPropagation();
-    openAnnotationEditorForAnnotation(annotation.annotation_id, mark);
+    if (!annotationToolbar) openAnnotationEditorForAnnotation(annotation.annotation_id, mark);
   });
 
   try {
@@ -1590,9 +1502,8 @@ interface AnnotationEditorOptions {
   annotation?: Annotation;
   quote: string;
   sectionId: string;
-  anchorRange?: Range;
   anchorElement?: HTMLElement;
-  anchorRect?: DOMRect;
+  selection?: AnnotationSelection;
 }
 
 function openAnnotationEditorForAnnotation(annotationId: string, anchor: HTMLElement): void {
@@ -1619,29 +1530,13 @@ function openAnnotationEditorForAnnotation(annotationId: string, anchor: HTMLEle
   });
 }
 
-function openAnnotationEditorForSelection(
-  kind: "note" | "todo",
-  quote: string,
-  sectionId: string,
-  range: Range
-): void {
-  openAnnotationEditor({
-    mode: "create",
-    kind,
-    quote,
-    sectionId,
-    anchorRange: range.cloneRange(),
-    anchorRect: range.getBoundingClientRect()
-  });
-}
-
 function openAnnotationEditor(options: AnnotationEditorOptions): void {
   activeAnnotationEditorClose?.("cancel");
   const isEdit = options.mode === "edit" && !!options.annotation;
   const annotation = options.annotation;
   const draftKey = isEdit
-    ? `edit:${annotation!.annotation_id}`
-    : `create:${options.kind}:${options.sectionId}:${options.quote.slice(0, 80)}`;
+    ? `${currentReaderCacheKey}:${currentDocId}:edit:${annotation!.annotation_id}`
+    : `${currentReaderCacheKey}:${currentDocId}:create:${options.kind}:${options.sectionId}:${options.quote.slice(0, 80)}`;
   const draft = annotationDrafts.get(draftKey);
   const initialText = draft?.text ?? (annotation ? annotationNoteText(annotation) : "");
   const annotationColorValue = annotation && (annotation.type === "highlight" || annotation.type === "note")
@@ -1652,13 +1547,8 @@ function openAnnotationEditor(options: AnnotationEditorOptions): void {
     ?? safeAnnotationColor(settings.annotatorColor)
     ?? ANNOTATION_COLOR_PRESETS[0];
   let todoStatus: "open" | "done" = draft?.status ?? (annotation?.type === "todo" ? annotation.status : "open");
-  let lastRect: DOMRect | null = options.anchorRect
-    ?? options.anchorElement?.getBoundingClientRect()
-    ?? options.anchorRange?.getBoundingClientRect()
-    ?? null;
   let closed = false;
-  const anchorElement = options.anchorElement ?? null;
-  const anchorRange = options.anchorRange ?? null;
+  const { anchorElement, selection } = options;
   const kindLabel = annotationKindLabel(options.kind);
 
   const editor = document.createElement("div");
@@ -1727,29 +1617,24 @@ function openAnnotationEditor(options: AnnotationEditorOptions): void {
     errorEl.textContent = "";
   };
 
+  const hasConflict = (): boolean => {
+    if (!annotation) return false;
+    const latest = currentAnnotations.find(entry => entry.annotation_id === annotation.annotation_id);
+    if (latest === annotation || JSON.stringify(latest) === JSON.stringify(annotation)) return false;
+    showError(latest
+      ? "This annotation changed elsewhere. Reopen it to review the latest version. Your draft is kept."
+      : "This annotation was deleted elsewhere. You can still copy your draft.");
+    saveBtn.disabled = true;
+    if (deleteBtn) deleteBtn.disabled = true;
+    return true;
+  };
+  if (annotation && draft?.baseUpdatedAt && draft.baseUpdatedAt !== annotation.updated_at) {
+    showError(`Your draft is from an earlier version. Current saved text: ${annotationNoteText(annotation)}`);
+  }
+
   const position = (): void => {
-    if (!lastRect) return;
-    if (anchorElement) {
-      if (!anchorElement.isConnected) return;
-      lastRect = anchorElement.getBoundingClientRect();
-    } else if (anchorRange) {
-      const rect = anchorRange.getBoundingClientRect();
-      if (rect.width > 0 || rect.height > 0) lastRect = rect;
-    }
-    const margin = 8;
-    const gap = 8;
-    const width = editor.offsetWidth;
-    const height = editor.offsetHeight;
-    if (!width || !height) return;
-    let left = lastRect.left + lastRect.width / 2 - width / 2;
-    let top = lastRect.bottom + gap;
-    if (top + height > globalThis.innerHeight - margin) {
-      top = lastRect.top - height - gap;
-    }
-    left = Math.max(margin, Math.min(left, globalThis.innerWidth - width - margin));
-    top = Math.max(margin, Math.min(top, globalThis.innerHeight - height - margin));
-    editor.style.left = `${left}px`;
-    editor.style.top = `${top}px`;
+    if (anchorElement?.isConnected) positionAnnotationPopover(editor, anchorElement.getBoundingClientRect());
+    else if (selection && !selection.range.collapsed) positionAnnotationPopover(editor, selection.releaseRect());
   };
 
   const onDocumentClick = (event: MouseEvent): void => {
@@ -1763,25 +1648,26 @@ function openAnnotationEditor(options: AnnotationEditorOptions): void {
     if (closed) return;
     closed = true;
     if (reason === "cancel") {
-      annotationDrafts.set(draftKey, { text: textarea.value, color: selectedColor, status: todoStatus });
+      annotationDrafts.set(draftKey, { text: textarea.value, color: selectedColor, status: todoStatus, baseUpdatedAt: annotation?.updated_at });
     }
     document.removeEventListener("click", onDocumentClick);
     globalThis.removeEventListener("scroll", position);
     globalThis.removeEventListener("resize", position);
     editor.remove();
     activeAnnotationEditorClose = null;
-    if (reason === "cancel" && restoreToolbar && options.mode === "create" && anchorRange) {
-      const selection = globalThis.getSelection();
-      if (selection) {
-        selection.removeAllRanges();
-        selection.addRange(anchorRange);
-        const sectionEl = contentOutput.querySelector(`[data-section-id="${options.sectionId}"]`);
-        if (sectionEl) showAnnotationToolbar(selection, sectionEl as HTMLElement);
-      }
+    checkAnnotationEditor = undefined;
+    if (restoreToolbar && selection && isCurrentAnnotationSelection(selection)) {
+      const { range, backward } = selection;
+      globalThis.getSelection()?.setBaseAndExtent(
+        backward ? range.endContainer : range.startContainer, backward ? range.endOffset : range.startOffset,
+        backward ? range.startContainer : range.endContainer, backward ? range.startOffset : range.endOffset
+      );
+      showAnnotationToolbar(selection, options.kind);
     }
   };
 
   const save = async (): Promise<void> => {
+    if (saveBtn.disabled || hasConflict()) return;
     clearError();
     const text = textarea.value.trim();
     if (options.kind !== "highlight" && !text) {
@@ -1859,41 +1745,44 @@ function openAnnotationEditor(options: AnnotationEditorOptions): void {
     saveBtn.disabled = true;
     saveBtn.textContent = "Saving...";
     try {
-      const result = await client.saveItemAnnotation(currentItemId, next);
+      const result = await saveReaderAnnotation(next, annotation?.updated_at);
       if (!result.saved) {
         throw new Error("The server rejected this annotation (it may already exist).");
       }
-      const index = currentAnnotations.findIndex((item) => item.annotation_id === next.annotation_id);
-      if (index >= 0) currentAnnotations[index] = next;
-      else currentAnnotations.push(next);
+      if (closed || next.doc_id !== currentDocId) return;
       annotationDrafts.delete(draftKey);
       cleanup("saved", false);
-      applyAnnotations(currentAnnotations);
-      showToast(isEdit ? "Annotation updated." : options.kind === "todo" ? "Todo saved." : "Note saved.", "success");
+      await readAfterAnnotationWrite();
+      feedback.show(isEdit ? "Annotation updated." : options.kind === "todo" ? "Todo saved." : "Note saved.", "success");
       globalThis.getSelection()?.removeAllRanges();
     } catch (error) {
       saveBtn.disabled = false;
       saveBtn.textContent = "Save";
+      if (error instanceof Error && error.message.startsWith("412")) await readAfterAnnotationWrite();
+      if (hasConflict()) return;
       showError(`Could not save. ${error instanceof Error ? error.message : String(error)}`);
     }
   };
 
   const removeAnnotation = async (): Promise<void> => {
-    if (!isEdit || !annotation) return;
+    if (!isEdit || !annotation || hasConflict()) return;
     if (deleteBtn) deleteBtn.disabled = true;
     try {
-      await client.deleteItemAnnotation(currentItemId, annotation.annotation_id);
+      await feedback.localWrite([annotation.annotation_id], () =>
+        client.deleteItemAnnotation(currentItemId, annotation.annotation_id, annotation.updated_at));
     } catch (error) {
       if (deleteBtn) deleteBtn.disabled = false;
+      if (error instanceof Error && error.message.startsWith("412")) await readAfterAnnotationWrite();
+      if (hasConflict()) return;
       showError(`Could not delete. ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
+    if (closed || annotation.doc_id !== currentDocId) return;
     const snapshot: Annotation = { ...annotation };
     annotationDrafts.delete(draftKey);
     cleanup("saved", false);
-    currentAnnotations = currentAnnotations.filter((item) => item.annotation_id !== annotation.annotation_id);
-    applyAnnotations(currentAnnotations);
-    showToast("Annotation deleted.", "neutral", 6000, {
+    await readAfterAnnotationWrite();
+    feedback.show("Annotation deleted.", "neutral", 6000, {
       label: "Undo",
       onClick: () => { void restoreDeletedAnnotation(snapshot); }
     });
@@ -1926,77 +1815,23 @@ function openAnnotationEditor(options: AnnotationEditorOptions): void {
   globalThis.addEventListener("resize", position);
   globalThis.setTimeout(() => document.addEventListener("click", onDocumentClick), 0);
   activeAnnotationEditorClose = (reason) => cleanup(reason, false);
-  textarea.focus();
+  checkAnnotationEditor = hasConflict;
+  textarea.focus({ preventScroll: true });
   textarea.setSelectionRange(textarea.value.length, textarea.value.length);
 }
 
 async function restoreDeletedAnnotation(annotation: Annotation): Promise<void> {
+  if (annotation.doc_id !== currentDocId) return;
   try {
-    const result = await client.saveItemAnnotation(currentItemId, annotation);
+    const result = await saveReaderAnnotation(annotation);
     if (!result.saved) {
       throw new Error("The server rejected the restore.");
     }
-    currentAnnotations.push(annotation);
-    applyAnnotations(currentAnnotations);
-    showToast("Annotation restored.", "success");
+    await readAfterAnnotationWrite();
+    feedback.show("Annotation restored.", "success");
   } catch (error) {
-    showToast(`Could not restore. ${error instanceof Error ? error.message : String(error)}`, "danger");
+    feedback.show(`Could not restore. ${error instanceof Error ? error.message : String(error)}`, "danger");
   }
-}
-
-function applySummaryIndicators(): void {
-  // Remove old indicators
-  for (const old of Array.from(contentOutput.querySelectorAll(".summary-indicator"))) {
-    old.remove();
-  }
-
-  const summaries = currentAnnotations.filter((a) => a.type === "summary");
-  for (const anno of summaries) {
-    const el = contentOutput.querySelector(`[data-section-id="${anno.section_id}"]`);
-    if (!el || el.querySelector(".summary-indicator")) continue;
-
-    const icon = document.createElement("span");
-    icon.className = "summary-indicator";
-    icon.textContent = "◈";
-    icon.title = "AI Summary";
-    icon.addEventListener("click", (e) => {
-      e.stopPropagation();
-      showSummaryInlinePopup(anno.section_id, icon);
-    });
-    el.insertBefore(icon, el.firstChild);
-  }
-}
-
-function showSummaryInlinePopup(sectionId: string, anchor: HTMLElement): void {
-  // Close any existing summary popup
-  const existing = document.querySelector(".summary-inline-popup");
-  if (existing?.parentNode) existing.remove();
-
-  const anno = currentAnnotations.find(
-    (a): a is SummaryAnnotation => a.type === "summary" && a.section_id === sectionId
-  );
-  if (!anno) return;
-
-  const popup = document.createElement("div");
-  popup.className = "summary-inline-popup";
-  popup.innerHTML = `
-    <div class="summary-inline-header">
-      <span>AI Summary</span>
-      <span style="font-size:10px;opacity:0.6">${escapeHtml(anno.ai_model ?? "")}</span>
-    </div>
-    <div class="summary-inline-body">${escapeHtml(anno.note ?? "")}</div>
-  `;
-
-  const closePopup = () => popup.remove();
-  const outsideClick = (e: MouseEvent) => {
-    if (!popup.contains(e.target as Node) && e.target !== anchor) {
-      popup.remove();
-      document.removeEventListener("click", outsideClick);
-    }
-  };
-  globalThis.setTimeout(() => document.addEventListener("click", outsideClick), 0);
-
-  anchor.insertAdjacentElement("afterend", popup);
 }
 
 function showAnnotationOrphanWarning(
@@ -2057,10 +1892,13 @@ function renderAnnotationSidebar(): void {
     if (count === 0) continue;
     const btn = document.createElement("button");
     btn.textContent = `${annotationKindLabel(type)} ${count}`;
-    btn.className = "annotation-filter-btn active";
+    btn.className = "annotation-filter-btn";
+    btn.classList.toggle("active", !hiddenAnnotationTypes.has(type));
     btn.title = `${count} ${type}(s)`;
     btn.addEventListener("click", () => {
       const visible = !btn.classList.contains("active");
+      if (visible) hiddenAnnotationTypes.delete(type);
+      else hiddenAnnotationTypes.add(type);
       btn.classList.toggle("active", visible);
       toggleAnnotationType(container, type, visible);
     });
@@ -2098,6 +1936,7 @@ function renderAnnotationSidebar(): void {
     const item = document.createElement("div");
     item.className = "annotation-item";
     item.dataset.type = kind;
+    if (hiddenAnnotationTypes.has(kind)) item.style.display = "none";
     item.dataset.sectionId = anno.section_id;
     if (done) item.classList.add("is-done");
 
@@ -2158,22 +1997,18 @@ function renderAnnotationSidebar(): void {
 
 async function setTodoStatus(annotation: Annotation, done: boolean): Promise<void> {
   if (annotation.type !== "todo") return;
-  const index = currentAnnotations.findIndex((item) => item.annotation_id === annotation.annotation_id);
-  if (index < 0) return;
   const updated: Annotation = {
     ...annotation,
     status: done ? "done" : "open",
     updated_at: new Date().toISOString()
   };
-  currentAnnotations[index] = updated;
-  applyAnnotations(currentAnnotations);
   try {
-    const result = await client.saveItemAnnotation(currentItemId, updated);
+    const result = await saveReaderAnnotation(updated, annotation.updated_at);
     if (!result.saved) throw new Error("The server rejected the update.");
   } catch (error) {
-    currentAnnotations[index] = annotation;
-    applyAnnotations(currentAnnotations);
-    showToast(`Could not update todo. ${error instanceof Error ? error.message : String(error)}`, "danger");
+    feedback.show(`Could not update todo. ${error instanceof Error ? error.message : String(error)}`, "danger");
+  } finally {
+    await readAfterAnnotationWrite();
   }
 }
 
@@ -2248,53 +2083,96 @@ function sourceSummary(item: KnowledgeItem | undefined, document: KnowledgeDocum
   }
 }
 
-function showAnnotationToolbar(selection: Selection, sectionEl: HTMLElement): void {
-  removeAnnotationToolbar();
-  if (!selection.rangeCount) return;
+interface AnnotationSelection {
+  sectionId: string;
+  text: string;
+  range: Range;
+  backward: boolean;
+  releaseRect: () => DOMRect;
+}
+
+function captureAnnotationSelection(event: MouseEvent): AnnotationSelection | undefined {
+  const selection = globalThis.getSelection();
+  if (!selection?.rangeCount || selection.isCollapsed) return;
   const range = selection.getRangeAt(0).cloneRange();
-  const selectedText = selection.toString().trim();
-  const sectionId = sectionEl.dataset.sectionId;
-  if (!selectedText || !sectionId || !currentDocId) return;
-  const rect = range.getBoundingClientRect();
+  const node = range.commonAncestorContainer;
+  const section = (node instanceof Element ? node : node.parentElement)?.closest<HTMLElement>("[data-section-id]");
+  const sectionId = section?.dataset.sectionId;
+  const text = range.toString().trim();
+  if (!section || !sectionId || !text || !contentOutput.contains(section) || section.closest(".section-translation")) return;
+
+  // Keep the release point relative to the moving end of the selection, so an
+  // open editor can follow its source if scrolling or wrapping moves that line.
+  const backward = selection.focusNode === range.startContainer && selection.focusOffset === range.startOffset;
+  const caret = range.cloneRange();
+  caret.collapse(backward);
+  const reference = caret.getClientRects().length ? caret : section;
+  const rect = reference.getBoundingClientRect();
+  const dx = event.clientX - rect.left;
+  const dy = event.clientY - rect.top;
+  return { sectionId, text, range, backward, releaseRect() {
+    const current = reference.getBoundingClientRect();
+    return new DOMRect(current.left + dx, current.top + dy, 0, 0);
+  } };
+}
+
+function isCurrentAnnotationSelection(selection: AnnotationSelection): boolean {
+  return contentOutput.contains(selection.range.commonAncestorContainer) && selection.range.toString().trim() === selection.text;
+}
+
+function positionAnnotationPopover(popover: HTMLElement, anchor: DOMRect): void {
+  const gap = 8;
+  const width = popover.offsetWidth;
+  const height = popover.offsetHeight;
+  const viewport = document.documentElement;
+  const left = anchor.left + (anchor.width - width) / 2;
+  const below = anchor.bottom + gap;
+  const top = below + height <= viewport.clientHeight - gap ? below : anchor.top - gap - height;
+  popover.style.left = `${Math.max(gap, Math.min(left, viewport.clientWidth - width - gap))}px`;
+  popover.style.top = `${Math.max(gap, Math.min(top, viewport.clientHeight - height - gap))}px`;
+}
+
+function showAnnotationToolbar(selection: AnnotationSelection, focusAction?: string): void {
+  removeAnnotationToolbar();
   const toolbar = document.createElement("div");
   toolbar.id = "annotation-toolbar";
-  toolbar.style.cssText = "position:fixed;visibility:hidden;z-index:200;";
+  toolbar.setAttribute("role", "group");
+  toolbar.setAttribute("aria-label", "Text annotation actions");
   toolbar.innerHTML = `
     <button data-action="highlight" type="button">Highlight</button>
     <button data-action="note" type="button">Note</button>
     <button data-action="todo" type="button">Todo</button>
   `;
-  document.body.append(toolbar);
-  const width = toolbar.offsetWidth;
-  const height = toolbar.offsetHeight;
-  let left = rect.left + rect.width / 2 - width / 2;
-  let top = rect.bottom + 6;
-  if (top + height > globalThis.innerHeight - 8) {
-    top = rect.top - height - 6;
-  }
-  left = Math.max(8, Math.min(left, globalThis.innerWidth - width - 8));
-  top = Math.max(8, Math.min(top, globalThis.innerHeight - height - 8));
-  toolbar.style.left = `${left}px`;
-  toolbar.style.top = `${top}px`;
-  toolbar.style.visibility = "";
+  // A mouse click on a button must not collapse the native text selection before its click handler runs.
+  toolbar.addEventListener("mousedown", event => { if (event.button === 0) event.preventDefault(); });
   for (const btn of Array.from(toolbar.querySelectorAll<HTMLButtonElement>("button"))) {
     btn.addEventListener("click", async () => {
       const action = btn.dataset.action ?? "highlight";
       removeAnnotationToolbar();
+      if (!isCurrentAnnotationSelection(selection)) return;
+      const { text, sectionId } = selection;
       if (action === "note" || action === "todo") {
-        openAnnotationEditorForSelection(action, selectedText, sectionId, range);
+        openAnnotationEditor({ mode: "create", kind: action, quote: text, sectionId, selection });
         return;
       }
-      const annotation = buildHighlightAnnotation(selectedText, sectionId);
-      if (await saveNewAnnotation(annotation)) {
-        selection.removeAllRanges();
+      const nativeSelection = globalThis.getSelection();
+      const selectedRange = nativeSelection?.rangeCount ? nativeSelection.getRangeAt(0) : null;
+      if (await saveNewAnnotation(buildHighlightAnnotation(text, sectionId))) {
+        if (selectedRange && nativeSelection?.rangeCount && nativeSelection.getRangeAt(0) === selectedRange) {
+          nativeSelection.removeAllRanges();
+        }
       }
     });
   }
+  annotationToolbar = { element: toolbar, selection };
+  document.body.append(toolbar);
+  positionAnnotationPopover(toolbar, selection.releaseRect());
+  if (focusAction) toolbar.querySelector<HTMLButtonElement>(`button[data-action="${focusAction}"]`)?.focus({ preventScroll: true });
 }
 
 function removeAnnotationToolbar(): void {
-  document.getElementById("annotation-toolbar")?.remove();
+  annotationToolbar?.element.remove();
+  annotationToolbar = undefined;
 }
 
 function buildHighlightAnnotation(text: string, sectionId: string): Annotation {
@@ -2319,16 +2197,15 @@ function buildHighlightAnnotation(text: string, sectionId: string): Annotation {
 async function saveNewAnnotation(annotation: Annotation): Promise<boolean> {
   if (!currentItemId) return false;
   try {
-    const result = await client.saveItemAnnotation(currentItemId, annotation);
+    const result = await saveReaderAnnotation(annotation);
     if (!result.saved) {
-      showToast("Could not save. This annotation may already exist.", "danger");
+      feedback.show("Could not save. This annotation may already exist.", "danger");
       return false;
     }
-    currentAnnotations.push(annotation);
-    applyAnnotations(currentAnnotations);
+    await readAfterAnnotationWrite();
     return true;
   } catch (error) {
-    showToast(`Could not save. ${error instanceof Error ? error.message : String(error)}`, "danger");
+    feedback.show(`Could not save. ${error instanceof Error ? error.message : String(error)}`, "danger");
     return false;
   }
 }
@@ -2366,25 +2243,10 @@ async function exportCurrentMarkdown(): Promise<void> {
   exportButton.textContent = "正在获取 Markdown…";
   try {
     if (!currentMarkdown) {
-      currentMarkdown = await fetchMarkdownWithRetry(docId);
+      const markdown = await fetchMarkdownWithRetry(docId);
       if (docId !== currentDocId) return;
-      const cached = await getCachedReaderItem(currentReaderCacheKey);
-      if (cached) {
-        await putCachedReaderItem({
-          ...cached,
-          markdown: currentMarkdown,
-          cachedAt: Date.now(),
-          lastAccessedAt: Date.now()
-        });
-      } else if (currentReaderBootstrap) {
-        await putCachedReaderItem({
-          key: currentReaderCacheKey,
-          bootstrap: currentReaderBootstrap,
-          markdown: currentMarkdown,
-          cachedAt: Date.now(),
-          lastAccessedAt: Date.now()
-        });
-      }
+      currentMarkdown = markdown;
+      await persistReaderSnapshot();
     }
     const exportText = buildExportMarkdown(currentMarkdown, currentAnnotations);
     if (docId !== currentDocId) return;
@@ -2400,9 +2262,9 @@ async function exportCurrentMarkdown(): Promise<void> {
       URL.revokeObjectURL(blobUrl);
       objectUrls.delete(blobUrl);
     }, 5000);
-    showToast("Markdown exported.", "success");
+    feedback.show("Markdown exported.", "success");
   } catch (error) {
-    showToast(error instanceof Error ? error.message : String(error), "danger");
+    feedback.show(error instanceof Error ? error.message : String(error), "danger");
   } finally {
     exportButton.disabled = !currentDocument;
     exportButton.classList.remove("is-loading");
