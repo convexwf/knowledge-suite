@@ -59,6 +59,38 @@ async function checkContrast(surface, textSelector) {
   return contrast(foreground).toFixed(1);
 }
 
+async function checkAnnotationContrast(mark) {
+  const contrast = await mark.evaluate(element => {
+    const style = getComputedStyle(element);
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext("2d");
+    context.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--bg-app");
+    context.fillRect(0, 0, 1, 1);
+    context.fillStyle = getComputedStyle(element.closest(".reader-content")).backgroundColor;
+    context.fillRect(0, 0, 1, 1);
+    context.globalAlpha = Number(style.opacity);
+    context.fillStyle = style.backgroundColor;
+    context.fillRect(0, 0, 1, 1);
+    const background = context.getImageData(0, 0, 1, 1).data;
+    context.fillStyle = style.color;
+    context.fillRect(0, 0, 1, 1);
+    const foreground = context.getImageData(0, 0, 1, 1).data;
+    const luminance = color => {
+      const [r, g, b] = Array.from(color).slice(0, 3).map(channel => {
+        const value = channel / 255;
+        return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const front = luminance(foreground);
+    const back = luminance(background);
+    return (Math.max(front, back) + 0.05) / (Math.min(front, back) + 0.05);
+  });
+  assert.ok(contrast >= 4.5, `annotation text contrast: ${contrast.toFixed(1)}:1`);
+  return contrast.toFixed(1);
+}
+
 async function checkSelectionToolbar(page, paragraph) {
   const toolbar = page.locator("#annotation-toolbar");
   const editor = page.locator(".annotation-editor");
@@ -185,6 +217,18 @@ try {
   await Promise.all([reader.goto(readerUrl), overview.goto(`${ext}/annotations.html?${query}`)]);
   const mark = reader.locator(`mark[data-annotation-id="${annotation.annotation_id}"]`);
   await mark.waitFor();
+  for (const theme of ["light", "dark"]) {
+    await worker.evaluate(theme => chrome.storage.local.set({ themeMode: theme }), theme);
+    await reader.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
+    await reader.mouse.move(0, 0);
+    await checkAnnotationContrast(mark);
+    await mark.hover();
+    await checkAnnotationContrast(mark);
+    await mark.evaluate(element => element.classList.add("is-done"));
+    await checkAnnotationContrast(mark);
+    await mark.evaluate(element => element.classList.remove("is-done"));
+  }
+  await reader.mouse.move(0, 0);
   // Hold an older bootstrap response while the live annotation snapshot advances.
   const captured = Promise.withResolvers();
   const release = Promise.withResolvers();
@@ -206,6 +250,8 @@ try {
   const converted = { ...annotation, type: "note", note: "Persisted remote note" };
   await write(base + "/annotations", "POST", converted);
   await note(reader, ".anno-item-body", converted.note);
+  const noteContrast = await checkAnnotationContrast(mark);
+  console.log(`Passed annotation colors: light and dark Todo, hover, completed Todo, converted Note contrast ${noteContrast}:1`);
   const lateBootstrap = reader.waitForResponse(r => r.url().includes("/bootstrap?"));
   release.resolve();
   await lateBootstrap;

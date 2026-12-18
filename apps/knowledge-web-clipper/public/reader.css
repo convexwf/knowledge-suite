@@ -3045,6 +3045,15 @@ h2 {
   box-shadow: 0 0 0 2px var(--bg-panel) inset;
 }
 
+:root[data-theme="dark"] .annotation-highlight {
+  background-color: color-mix(
+    in srgb,
+    var(--annotation-highlight-color, var(--annotation-highlight)) 30%,
+    var(--bg-panel)
+  );
+  color: #fff4c4;
+}
+
 :root[data-theme="dark"] .annotation-highlight.annotation-kind-todo {
   border-bottom-color: rgba(129, 161, 255, 0.7);
 }
