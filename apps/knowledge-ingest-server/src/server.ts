@@ -819,9 +819,13 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
       .send(loaded.bytes);
   });
 
-  app.get("/api/sync/collections", async () => ({
-    collections: await store.exportCollections()
-  }));
+  app.get("/api/sync/collections", async (request, reply) => {
+    const payload = { collections: await store.exportCollections() };
+    const etag = `"${sha256Text(JSON.stringify(payload))}"`;
+    reply.header("etag", etag).header("cache-control", "private, no-cache");
+    if (matchesEtag(request.headers["if-none-match"], etag)) return reply.code(304).send();
+    return payload;
+  });
 
   if (syncRunner) {
     app.post("/api/sync/run", async (_request, reply) => {
@@ -848,9 +852,9 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
       });
     }
 
-    const etag = `"${loaded.contentHash}"`;
-    if (matchesEtag(request.headers["if-none-match"], etag)) {
-      return reply.code(304).header("etag", etag).send();
+    const contentEtag = `"${loaded.contentHash}"`;
+    if (matchesEtag(request.headers["if-none-match"], contentEtag)) {
+      return reply.code(304).header("etag", contentEtag).send();
     }
 
     const manifest = buildPackageManifest({
@@ -859,7 +863,7 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
       sourceType: loaded.item.sourceType,
       title: loaded.item.displayTitle ?? loaded.document.meta.title,
       contentHash: loaded.contentHash,
-      generatedAt: new Date().toISOString(),
+      generatedAt: loaded.document.meta.ingested_at,
       sections: loaded.document.sections.length,
       entries: loaded.entries,
       assets: loaded.entries
@@ -878,11 +882,33 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
       ...loaded.entries
     ]);
 
-    return reply
+    const range = request.headers.range;
+    const resumable = request.headers["x-package-resume"] === "1" || range !== undefined;
+    const etag = resumable ? `"zip-${sha256Buffer(archive)}"` : contentEtag;
+    reply
       .header("etag", etag)
-      .header("cache-control", "private, no-store")
-      .type("application/zip")
-      .send(archive);
+      .header("x-package-content-etag", contentEtag)
+      .header("accept-ranges", "bytes")
+      .header("cache-control", "private, no-store, no-transform");
+    if (matchesEtag(request.headers["if-none-match"], etag)) {
+      return reply.code(304).send();
+    }
+    const ifRange = request.headers["if-range"];
+    if (range && (ifRange === undefined || ifRange === etag)) {
+      const match = /^bytes=(\d+)-(\d*)$/.exec(range);
+      if (match) {
+        const start = Number(match[1]);
+        const end = match[2] ? Math.min(Number(match[2]), archive.length - 1) : archive.length - 1;
+        if (start >= archive.length || start > end) {
+          return reply.code(416).header("content-range", `bytes */${archive.length}`).send();
+        }
+        return reply.code(206)
+          .header("content-range", `bytes ${start}-${end}/${archive.length}`)
+          .type("application/zip")
+          .send(archive.subarray(start, end + 1));
+      }
+    }
+    return reply.type("application/zip").send(archive);
   });
 
   app.get("/api/documents/:docId", async (request) => {
@@ -904,9 +930,13 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
     await reply.type("text/markdown; charset=utf-8").send(await store.loadMarkdown(params.docId));
   });
 
-  app.get("/api/documents/:docId/annotations", async (request) => {
+  app.get("/api/documents/:docId/annotations", async (request, reply) => {
     const params = request.params as { docId: string };
-    return { doc_id: params.docId, annotations: await store.loadAnnotations(params.docId) };
+    const payload = { doc_id: params.docId, annotations: await store.loadAnnotations(params.docId) };
+    const etag = `"${sha256Text(JSON.stringify(payload))}"`;
+    reply.header("etag", etag).header("cache-control", "private, no-cache");
+    if (matchesEtag(request.headers["if-none-match"], etag)) return reply.code(304).send();
+    return payload;
   });
 
   app.get("/api/items/:itemId/annotations", async (request, reply) => {

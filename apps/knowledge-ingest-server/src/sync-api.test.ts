@@ -184,6 +184,28 @@ describe("sync api", () => {
 
     expect(expectedContentHash(entries)).toBe(catalogItem.contentHash);
 
+    const url = `/api/items/${encodeURIComponent(itemId)}/package`;
+    const headers = { authorization: `Bearer ${TOKEN}`, "x-package-resume": "1" };
+    const full = await app.inject({ method: "GET", url, headers });
+    expect(full.rawPayload.equals(response.rawPayload)).toBe(true);
+    const validator = full.headers.etag as string;
+    expect(validator).toMatch(/^"zip-[0-9a-f]{64}"$/);
+    const partial = await app.inject({
+      method: "GET", url, headers: { ...headers, range: "bytes=64-", "if-range": validator }
+    });
+    expect(partial.statusCode).toBe(206);
+    expect(partial.headers["content-range"]).toBe(`bytes 64-${full.rawPayload.length - 1}/${full.rawPayload.length}`);
+    expect(partial.rawPayload.equals(full.rawPayload.subarray(64))).toBe(true);
+    const replaced = await app.inject({
+      method: "GET", url, headers: { ...headers, range: "bytes=64-", "if-range": '"old"' }
+    });
+    expect(replaced.statusCode).toBe(200);
+    expect(replaced.rawPayload.equals(full.rawPayload)).toBe(true);
+    const unsatisfiable = await app.inject({
+      method: "GET", url, headers: { ...headers, range: `bytes=${full.rawPayload.length}-`, "if-range": validator }
+    });
+    expect(unsatisfiable.statusCode).toBe(416);
+
     const notModified = await app.inject({
       method: "GET",
       url: `/api/items/${encodeURIComponent(itemId)}/package`,
