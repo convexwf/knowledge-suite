@@ -1,4 +1,5 @@
 import { createKnowledgeApiClient } from "./api-client.js";
+import { annotationContextKey, readAnnotationContext } from "./annotation-context.js";
 import {
   annotationKind,
   annotationKindIcon,
@@ -9,12 +10,13 @@ import {
 } from "./annotation-utils.js";
 import { subscribeToChanges } from "./change-subscription.js";
 import { PageFeedback } from "./page-feedback.js";
+import { getReaderCacheScope } from "./reader-cache.js";
 import { hasServerProfileChange } from "./server-profiles.js";
 import { getSettings } from "./settings.js";
 import { annotationSnapshot, overviewSnapshot } from "./sync-changes.js";
 import { openKnowledgePage } from "./tabs.js";
 import { bindThemeModePreference } from "./theme.js";
-import type { Annotation, AnnotationItemSummary, AnnotationType } from "./types.js";
+import type { Annotation, AnnotationContext, AnnotationItemSummary, AnnotationType } from "./types.js";
 
 type AnnotationFilter = AnnotationType | "all" | "open-todo";
 type EditableAnnotation = Extract<Annotation, { type: "highlight" | "note" | "todo" | "summary" }>;
@@ -30,6 +32,7 @@ bindThemeModePreference(settings.themeMode);
 const query = new URLSearchParams(globalThis.location.search);
 const category = query.get("category") || "default";
 const client = createKnowledgeApiClient(settings, category);
+const cacheScope = getReaderCacheScope(settings, category);
 const requestedItemId = query.get("itemId");
 
 const navList = element<HTMLDivElement>("anno-nav-list");
@@ -60,6 +63,35 @@ let hasDetail = false;
 let loadingDetail = false;
 let detailError: string | undefined;
 const writing = new Set<string>();
+const contextRequests = new Map<string, Promise<AnnotationContext | undefined>>();
+interface ContextControls {
+  trigger: HTMLButtonElement;
+  panel: HTMLElement;
+  quote?: HTMLElement;
+}
+interface ContextPreview {
+  key: string;
+  annotation: Annotation;
+  itemId: string;
+  controls: ContextControls;
+  status: "loading" | "ready" | "unavailable" | "error";
+  context?: AnnotationContext;
+}
+let preview: ContextPreview | undefined;
+
+// Let the click finish before collapsing the preview and shifting the cards below it.
+document.addEventListener("click", dismissTransientControls);
+document.addEventListener("keydown", event => {
+  if (event.key !== "Escape" || event.defaultPrevented) return;
+  const openMenu = document.querySelector<HTMLDetailsElement>(".anno-menu[open]");
+  if (openMenu) {
+    openMenu.open = false;
+    openMenu.querySelector("summary")?.focus();
+  } else if (preview) {
+    closeContext(true);
+  } else return;
+  event.preventDefault();
+});
 
 element<HTMLButtonElement>("back-to-items").addEventListener("click", () => {
   if (!canLeaveDraft()) return;
@@ -150,6 +182,7 @@ function renderNav(): void {
 
 async function selectItem(item: AnnotationItemSummary | undefined, signal: AbortSignal): Promise<void> {
   ++detailSequence;
+  closeContext();
   feedback.resetScope();
   currentItem = item;
   annotations = [];
@@ -241,6 +274,7 @@ function renderList(): void {
     matching.unshift(draft.annotation);
   }
   list.replaceChildren(...matching.map(renderCard));
+  if (preview && !list.contains(preview.controls.panel)) closeContext();
   if (selection) {
     const input = list.querySelector("textarea");
     input?.focus();
@@ -298,8 +332,11 @@ function renderCard(annotation: Annotation): HTMLElement {
     card.append(textElement("p", annotationBody(annotation) || "(empty)", "anno-card-body"));
   }
   const quote = annotationTextRef(annotation);
+  const sourceRow = textElement("div", "", "anno-source-row");
+  let savedQuote: HTMLElement | undefined;
   if (quote && annotationNoteText(annotation).trim()) {
-    card.append(textElement("blockquote", quote, "anno-card-quote"));
+    savedQuote = textElement("blockquote", quote, "anno-card-quote");
+    sourceRow.append(savedQuote);
   }
 
   const footer = textElement("div", "", "anno-card-footer");
@@ -314,7 +351,29 @@ function renderCard(annotation: Annotation): HTMLElement {
   }
 
   const actions = textElement("div", "", "anno-actions");
-  if (!annotation.orphaned) actions.append(button("Go to source", () => openReader(annotation)));
+  const itemId = currentItem?.itemId;
+  if (itemId) {
+    const key = annotationContextKey(cacheScope, itemId, annotation);
+    const panel = textElement("section", "", "anno-context-preview");
+    panel.id = `anno-context-${annotation.annotation_id}`;
+    panel.setAttribute("aria-label", "Source context");
+    panel.hidden = true;
+    const trigger = iconButton("View context", "context", () => toggleContext(key, itemId, annotation, controls));
+    trigger.setAttribute("aria-controls", panel.id);
+    trigger.setAttribute("aria-expanded", "false");
+    const controls = { trigger, panel, quote: savedQuote };
+    if (savedQuote) {
+      sourceRow.append(trigger);
+      card.append(sourceRow);
+    } else {
+      actions.append(trigger);
+    }
+    card.append(panel);
+    if (preview?.key === key) {
+      preview.controls = controls;
+      renderContext(preview);
+    }
+  }
   if (editable(annotation)) actions.append(button("Edit", () => startEdit(annotation)));
   actions.append(button("Copy", () => void copyText(editing?.value ?? annotationBody(annotation))));
   const context = textElement("p", `Section ${annotation.section_id}${annotation.type === "summary" ? ` · ${annotation.ai_model}` : ""}`, "anno-card-context");
@@ -337,6 +396,114 @@ function renderCard(annotation: Annotation): HTMLElement {
   footer.append(meta, actions);
   card.append(footer, context);
   return card;
+}
+
+function iconButton(label: string, icon: "context" | "reader", action: () => void): HTMLButtonElement {
+  const control = button("", action, "anno-icon-button");
+  control.setAttribute("aria-label", label);
+  control.title = label;
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(svg.namespaceURI, "path");
+  path.setAttribute("d", icon === "context"
+    ? "M5 5h14M5 19h14M5 9h14v6H5z"
+    : "M13 5h6v6M19 5l-9 9M10 5H5v14h14v-5");
+  svg.append(path);
+  control.append(svg);
+  return control;
+}
+
+function dismissTransientControls(event: Event): void {
+  if (!(event.target instanceof Node)) return;
+  const target = event.target;
+  if (preview && !preview.controls.panel.contains(target) && !preview.controls.trigger.contains(target)) {
+    closeContext();
+  }
+  for (const menu of Array.from(document.querySelectorAll<HTMLDetailsElement>(".anno-menu[open]"))) {
+    if (!menu.contains(target)) menu.open = false;
+  }
+}
+
+function toggleContext(key: string, itemId: string, annotation: Annotation, controls: ContextControls): void {
+  const alreadyOpen = preview?.key === key;
+  closeContext();
+  if (alreadyOpen) return;
+  preview = { key, itemId, annotation, controls, status: "loading" };
+  void loadContext(preview);
+}
+
+function closeContext(returnFocus = false): void {
+  if (!preview) return;
+  const { trigger, panel, quote } = preview.controls;
+  preview = undefined;
+  trigger.setAttribute("aria-expanded", "false");
+  trigger.setAttribute("aria-label", "View context");
+  trigger.title = "View context";
+  panel.hidden = true;
+  if (quote) quote.hidden = false;
+  if (returnFocus) trigger.focus();
+}
+
+async function loadContext(request: ContextPreview): Promise<void> {
+  request.status = "loading";
+  renderContext(request);
+  let pending = contextRequests.get(request.key);
+  if (!pending) {
+    pending = readAnnotationContext(client, cacheScope, request.itemId, request.annotation, page.signal)
+      .finally(() => contextRequests.delete(request.key));
+    contextRequests.set(request.key, pending);
+  }
+  try {
+    request.context = await pending;
+    request.status = request.context ? "ready" : "unavailable";
+  } catch {
+    request.status = "error";
+  }
+  if (preview === request && !page.signal.aborted) renderContext(request);
+}
+
+function renderContext(request: ContextPreview): void {
+  const { panel, trigger, quote } = request.controls;
+  const context = request.context;
+  const savedQuote = annotationTextRef(request.annotation);
+  panel.hidden = false;
+  trigger.setAttribute("aria-expanded", "true");
+  trigger.setAttribute("aria-label", "Hide context");
+  trigger.title = "Hide context";
+  panel.setAttribute("aria-busy", String(request.status === "loading"));
+  panel.replaceChildren();
+
+  const header = textElement("div", "", "anno-context-header");
+  if (context?.heading) header.append(textElement("span", context.heading));
+  if (!request.annotation.orphaned) header.append(iconButton("Open source in Reader", "reader", () => openReader(request.annotation)));
+  if (header.childElementCount) panel.append(header);
+
+  if (request.status === "ready" && context) {
+    if (context.before) panel.append(textElement("p", context.before, "anno-context-neighbor"));
+    const center = textElement("p", context.target, "anno-context-target");
+    const start = savedQuote ? context.target.indexOf(savedQuote) : -1;
+    if (start >= 0 && savedQuote) {
+      center.replaceChildren(context.target.slice(0, start), textElement("mark", savedQuote),
+        context.target.slice(start + savedQuote.length));
+      if (quote) quote.hidden = true;
+    } else if (quote) {
+      quote.hidden = false;
+    }
+    panel.append(center);
+    if (context.after) panel.append(textElement("p", context.after, "anno-context-neighbor"));
+    return;
+  }
+
+  if (quote) quote.hidden = false;
+  const notice = textElement("div", "", "anno-context-status");
+  notice.setAttribute("role", "status");
+  if (request.status === "loading") notice.textContent = "Loading context…";
+  if (request.status === "unavailable") notice.textContent = "Original location unavailable";
+  if (request.status === "error") {
+    notice.append("Context unavailable ", button("Retry", () => void loadContext(request)));
+  }
+  panel.append(notice);
 }
 
 function editable(annotation: Annotation): annotation is EditableAnnotation {

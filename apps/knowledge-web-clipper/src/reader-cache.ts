@@ -1,12 +1,14 @@
-import type { ExtensionSettings, ReaderBootstrapResult, ReadingProgressSnapshot, TranslationBundleResponse } from "./types.js";
+import type { AnnotationContext, ExtensionSettings, ReaderBootstrapResult, ReadingProgressSnapshot, TranslationBundleResponse } from "./types.js";
 
 const DATABASE_NAME = "knowledge-suite-reader-cache";
-const DATABASE_VERSION = 2;
+const DATABASE_VERSION = 3;
 const LIST_STORE = "lists";
 const ITEM_STORE = "items";
 const PROGRESS_STORE = "progress";
 const ASSET_STORE = "assets";
 const TRANSLATION_STORE = "translations";
+const ANNOTATION_CONTEXT_STORE = "annotation-contexts";
+const MAX_ANNOTATION_CONTEXTS = 100;
 const MAX_LIST_SNAPSHOTS = 20;
 export const MAX_CACHED_READER_ITEMS = 10;
 const MAX_PROGRESS_SNAPSHOTS = 1000;
@@ -90,6 +92,19 @@ export async function putCachedList<T>(key: string, value: T): Promise<void> {
 
 export async function getCachedReaderItem(key: string): Promise<CachedReaderItem | undefined> {
   return getAndTouch<CachedReaderItem>(ITEM_STORE, key);
+}
+
+export async function peekCachedReaderItem(key: string): Promise<CachedReaderItem | undefined> {
+  return getAndTouch<CachedReaderItem>(ITEM_STORE, key, false);
+}
+
+export async function getCachedAnnotationContext(key: string): Promise<AnnotationContext | undefined> {
+  return (await getAndTouch<CacheRecord<AnnotationContext>>(ANNOTATION_CONTEXT_STORE, key))?.value;
+}
+
+export async function putCachedAnnotationContext(key: string, value: AnnotationContext): Promise<void> {
+  const now = Date.now();
+  await putLruRecord(ANNOTATION_CONTEXT_STORE, { key, value, cachedAt: now, lastAccessedAt: now }, MAX_ANNOTATION_CONTEXTS);
 }
 
 export async function putCachedReaderItem(entry: CachedReaderItem): Promise<void> {
@@ -201,18 +216,19 @@ export async function putCachedAsset(key: string, blob: Blob): Promise<void> {
 
 async function getAndTouch<T extends { key: string; lastAccessedAt: number }>(
   storeName: string,
-  key: string
+  key: string,
+  touch = true
 ): Promise<T | undefined> {
   try {
     const database = await openDatabase();
     return await new Promise<T | undefined>((resolve, reject) => {
-      const transaction = database.transaction(storeName, "readwrite");
+      const transaction = database.transaction(storeName, touch ? "readwrite" : "readonly");
       const store = transaction.objectStore(storeName);
       const request = store.get(key) as IDBRequest<T | undefined>;
       let result: T | undefined;
       request.onsuccess = () => {
         result = request.result;
-        if (result) {
+        if (result && touch) {
           result.lastAccessedAt = Date.now();
           store.put(result);
         }
@@ -266,17 +282,32 @@ function openDatabase(): Promise<IDBDatabase> {
       return;
     }
     const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
+    let blocked = false;
     request.onupgradeneeded = () => {
       const database = request.result;
-      for (const storeName of [LIST_STORE, ITEM_STORE, PROGRESS_STORE, ASSET_STORE, TRANSLATION_STORE]) {
+      for (const storeName of [LIST_STORE, ITEM_STORE, PROGRESS_STORE, ASSET_STORE, TRANSLATION_STORE, ANNOTATION_CONTEXT_STORE]) {
         if (!database.objectStoreNames.contains(storeName)) {
           database.createObjectStore(storeName, { keyPath: "key" });
         }
       }
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const database = request.result;
+      if (blocked) {
+        database.close();
+        return;
+      }
+      database.onversionchange = () => {
+        database.close();
+        databasePromise = undefined;
+      };
+      resolve(database);
+    };
     request.onerror = () => reject(request.error ?? new Error("Could not open Reader cache."));
-    request.onblocked = () => reject(new Error("Reader cache upgrade was blocked."));
+    request.onblocked = () => {
+      blocked = true;
+      reject(new Error("Reader cache upgrade was blocked."));
+    };
   }).catch((error: unknown) => {
     databasePromise = undefined;
     throw error;

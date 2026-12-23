@@ -598,6 +598,15 @@ export interface AnnotationListResult {
   annotations: Annotation[];
 }
 
+export interface AnnotationContext {
+  docId: string;
+  sectionId: string;
+  heading: string;
+  before: string;
+  target: string;
+  after: string;
+}
+
 export interface AnnotationSaveResult {
   saved: boolean;
   annotation_id: string;

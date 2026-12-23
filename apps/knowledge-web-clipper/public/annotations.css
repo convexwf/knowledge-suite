@@ -210,6 +210,86 @@
   padding-inline-start: 10px;
 }
 
+.anno-source-row {
+  align-items: start;
+  display: flex;
+  gap: 8px;
+}
+
+.anno-source-row blockquote {
+  flex: 1;
+  min-width: 0;
+}
+
+.anno-icon-button {
+  align-items: center;
+  display: inline-flex;
+  flex: none;
+  justify-content: center;
+  min-height: 34px;
+  padding: 6px;
+  width: 34px;
+}
+
+.anno-icon-button svg {
+  fill: none;
+  height: 18px;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.6;
+  width: 18px;
+}
+
+.anno-icon-button[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--accent-primary) 13%, var(--bg-panel));
+  border-color: var(--accent-primary);
+}
+
+.anno-context-preview {
+  background: var(--bg-app);
+  border-inline-start: 2px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+}
+
+.anno-context-header {
+  align-items: center;
+  color: var(--text-muted);
+  display: flex;
+  font-size: 12px;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.anno-context-header button {
+  margin-inline-start: auto;
+}
+
+.anno-context-preview p {
+  font: 14px/1.6 var(--font-reading);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.anno-context-neighbor,
+.anno-context-status {
+  color: var(--text-muted);
+}
+
+.anno-context-status {
+  font-size: 13px;
+}
+
+.anno-context-target mark {
+  background: var(--bg-warning);
+  border-radius: 2px;
+  color: var(--text-strong);
+}
+
 .anno-card-meta,
 .anno-card-context {
   color: var(--text-muted);

@@ -415,6 +415,14 @@ try {
   await write(notePath, "POST", workspaceNote);
   const workspaceTodo = { ...workspaceNote, annotation_id: crypto.randomUUID(), type: "todo", status: "open", note: "Follow up later" };
   await write(notePath, "POST", workspaceTodo);
+  let contextRequests = 0;
+  let releaseContext;
+  const slowContext = new Promise(resolve => { releaseContext = resolve; });
+  await overview.route("**/api/items/*/annotations/*/context?*", async route => {
+    ++contextRequests;
+    if (contextRequests === 1) await slowContext;
+    await route.continue();
+  });
   await overview.goto(`${ext}/annotations.html?${new URLSearchParams({ category: "bot", itemId: workspaceId })}`);
   await overview.bringToFront();
   const card = overview.locator(`[data-annotation-id="${workspaceNote.annotation_id}"]`);
@@ -456,7 +464,40 @@ try {
   await card.getByRole("button", { name: "Copy", exact: true }).click();
   await toast(overview, "Copied").waitFor();
   assert.equal(await overview.getByRole("button", { name: "Delete all annotations", exact: true }).isVisible(), false);
-  await card.getByRole("button", { name: "Go to source", exact: true }).click();
+  assert.equal(contextRequests, 0, "loading and editing the list does not prefetch context");
+  const showContext = row => row.getByRole("button", { name: "View context", exact: true });
+  const panel = card.getByRole("region", { name: "Source context" });
+  await showContext(card).click();
+  try {
+    await panel.getByText("Loading context…").waitFor();
+    assert.equal(await card.locator(".anno-card-quote").isVisible(), true, "saved quote remains visible on a slow connection");
+  } finally {
+    releaseContext();
+  }
+  await panel.locator("mark").getByText("Source paragraph 20.", { exact: true }).waitFor();
+  await panel.getByText(/Source paragraph 19/).waitFor();
+  await panel.getByText(/Source paragraph 21/).waitFor();
+  assert.equal(contextRequests, 1);
+  await panel.locator("mark").click();
+  assert.equal(await panel.isVisible(), true, "clicking within the preview keeps it open");
+  await card.getByRole("button", { name: "Edit", exact: true }).click();
+  await editor.waitFor();
+  assert.equal(await panel.isVisible(), false, "an outside action closes the preview");
+  await card.getByRole("button", { name: "Cancel", exact: true }).click();
+
+  await context.setOffline(true);
+  try {
+    await showContext(card).click();
+    await panel.locator("mark").waitFor();
+    assert.equal(contextRequests, 1, "repeat preview uses its local excerpt offline");
+    await overview.keyboard.press("Escape");
+    assert.equal(await panel.isVisible(), false);
+    assert.equal(await showContext(card).evaluate(node => node === document.activeElement), true);
+  } finally {
+    await context.setOffline(false);
+  }
+  await showContext(card).click();
+  await panel.getByRole("button", { name: "Open source in Reader", exact: true }).click();
   await reader.waitForURL(url => url.searchParams.get("annotationId") === workspaceNote.annotation_id);
   const focused = reader.locator(`mark[data-annotation-id="${workspaceNote.annotation_id}"].annotation-source-focus`);
   await focused.waitFor();
@@ -464,7 +505,29 @@ try {
     const box = node.getBoundingClientRect();
     return box.top > 0 && box.bottom < innerHeight;
   }), "linked annotation is in the viewport");
+  await reader.waitForFunction(async ({ workspaceId, workspaceDoc }) => {
+    const cache = await import(chrome.runtime.getURL("reader-cache.js"));
+    const settings = await (await import(chrome.runtime.getURL("settings.js"))).getSettings();
+    const snapshot = await cache.peekCachedReaderItem(cache.getReaderItemCacheKey(cache.getReaderCacheScope(settings, "bot"), workspaceId));
+    return snapshot?.bootstrap.document?.doc_id === workspaceDoc;
+  }, { workspaceId, workspaceDoc });
+  const todoCard = overview.locator(`[data-annotation-id="${workspaceTodo.annotation_id}"]`);
+  await overview.bringToFront();
+  await context.setOffline(true);
+  try {
+    await showContext(todoCard).click();
+    await todoCard.getByRole("region", { name: "Source context" }).locator("mark").waitFor();
+    assert.equal(contextRequests, 1, "an unseen anchor uses the existing Reader document offline");
+    assert.equal(await overview.getByRole("region", { name: "Source context" }).count(), 1);
+  } finally {
+    await context.setOffline(false);
+  }
+  const staleContext = await fetch(`${origin}/api/items/${encodeURIComponent(workspaceId)}`
+    + `/annotations/${workspaceNote.annotation_id}/context?category=bot&docId=${doc_id}`,
+  { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(staleContext.status, 404, "a previous document version cannot fetch the current context");
   console.log("Passed annotation workspace E2E: multiline text, search, open todos, edit, copy and source navigation.");
+  console.log("Passed annotation context E2E: one cold request, offline excerpt and Reader cache, outside click and Escape.");
 } finally {
   await context?.close();
   await app?.close();

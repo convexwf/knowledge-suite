@@ -1,5 +1,6 @@
 import {
   Annotation,
+  AnnotationContext,
   AnnotationDeleteAllResult,
   AnnotationDeleteResult,
   AnnotationItemListResult,
@@ -182,6 +183,7 @@ export interface KnowledgeApiClient {
     next: { itemId: string; title?: string; normalizedUrl?: string } | null;
   }>;
   itemAnnotations(itemId: string, signal?: AbortSignal): Promise<AnnotationListResult>;
+  annotationContext(itemId: string, annotationId: string, docId: string, signal?: AbortSignal): Promise<AnnotationContext>;
   saveItemAnnotation(itemId: string, annotation: Annotation, expectedUpdatedAt?: string): Promise<AnnotationSaveResult>;
   deleteItemAnnotation(itemId: string, annotationId: string, expectedUpdatedAt?: string): Promise<AnnotationDeleteResult>;
   deleteAnnotationsForItem(itemId: string): Promise<AnnotationDeleteAllResult>;
@@ -651,6 +653,14 @@ export function createKnowledgeApiClient(settings: ExtensionSettings, category =
       settings.token,
       "GET",
       `/api/items/${encodeURIComponent(itemId)}/annotations`,
+      undefined,
+      { ...options, signal }
+    ),
+    annotationContext: (itemId, annotationId, docId, signal) => request<AnnotationContext>(
+      baseUrl,
+      settings.token,
+      "GET",
+      `/api/items/${encodeURIComponent(itemId)}/annotations/${encodeURIComponent(annotationId)}/context?${new URLSearchParams({ docId })}`,
       undefined,
       { ...options, signal }
     ),

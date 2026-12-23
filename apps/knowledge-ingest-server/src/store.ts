@@ -4095,6 +4095,13 @@ export class KnowledgeStore {
 
   // ── annotations ────────────────────────────────────────────────────────
 
+  async loadAnnotationAnchor(docId: string, annotationId: string): Promise<{ section_id: string; text_ref: string | null } | undefined> {
+    await this.ensure();
+    return this.database!.prepare(
+      "SELECT section_id, text_ref FROM annotations WHERE annotation_id = ? AND doc_id = ? AND orphaned = 0"
+    ).get(annotationId, docId) as { section_id: string; text_ref: string | null } | undefined;
+  }
+
   async loadAnnotations(docId: string): Promise<Annotation[]> {
     await this.ensure();
     const rows = this.database!.prepare(

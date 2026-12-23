@@ -64,6 +64,7 @@ import { CategoryItemConflictError, CategoryStoreRegistry } from "./category-sto
 import { RemoteSuiteClient } from "./sync/remote.js";
 import { DailySyncScheduler, SyncBusyError, SyncRunner } from "./sync/runner.js";
 import { buildZipArchive } from "./zip.js";
+import { buildAnnotationContext } from "./annotation-context.js";
 
 function matchesEtag(header: string | string[] | undefined, etag: string): boolean {
   const value = Array.isArray(header) ? header.join(",") : header;
@@ -946,6 +947,20 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
     const docId = detail.document?.doc_id ?? detail.item?.activeDocId;
     if (!docId) return { doc_id: null, annotations: [] };
     return { doc_id: docId, annotations: await store.loadAnnotations(docId) };
+  });
+
+  app.get("/api/items/:itemId/annotations/:annotationId/context", async (request, reply) => {
+    const { itemId, annotationId } = request.params as { itemId: string; annotationId: string };
+    const { docId } = request.query as { docId?: string };
+    const item = await store.loadItem(itemId);
+    if (!item?.activeDocId || !docId || item.activeDocId !== docId) {
+      return reply.code(404).send({ error: "annotation_context_not_found" });
+    }
+    const annotation = await store.loadAnnotationAnchor(docId, annotationId);
+    const document = annotation && await store.loadDocument(docId);
+    const context = annotation && document && buildAnnotationContext(document, annotation);
+    if (!context) return reply.code(404).send({ error: "annotation_context_not_found" });
+    return reply.header("cache-control", "private, no-store").send(context);
   });
 
   app.post("/api/documents/:docId/annotations", async (request) => {
