@@ -2553,6 +2553,9 @@ describe("knowledge ingest server", () => {
       normalizedUrl: "https://example.com/collection/article",
       docId: saved.json().document.doc_id,
       rawdocId: saved.json().rawdoc.rawdoc_id,
+      sourceType: "url",
+      itemState: "parsed",
+      state: "saved",
       orderIndex: 0
     });
 

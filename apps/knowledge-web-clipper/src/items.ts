@@ -106,7 +106,6 @@ function normalizeCategoryFilter(value: string | null | undefined): CategoryFilt
 let activeCategoryFilter: CategoryFilter = normalizeCategoryFilter(query.get("category"));
 let client = createKnowledgeApiClient(settings, activeCategoryFilter);
 
-let currentItems: KnowledgeItem[] = [];
 let markdownScan: MarkdownImportScan | undefined;
 let githubScan: GitHubMarkdownScanResult | undefined;
 let markdownFolderHandle: MarkdownDirectoryHandle | undefined;
@@ -234,6 +233,9 @@ selectAll.addEventListener("change", () => {
   const checked = selectAll.checked;
   for (const checkbox of Array.from(itemCheckboxes())) {
     checkbox.checked = checked;
+  }
+  for (const host of Array.from(itemList.querySelectorAll<HTMLElement>(".collection-members"))) {
+    host.dataset.parentSelected = String(checked);
   }
   updateBatchBar();
 });
@@ -906,14 +908,12 @@ async function reloadServerProfileInternal(): Promise<void> {
     ? `${activeProfile.id}\u0000${activeProfile.serverUrl}\u0000${activeProfile.token}`
     : "";
   if (previousSignature === nextSignature) return;
-  currentItems = [];
   collectionDetailCache.clear();
   renderFilterBar();
   await refreshItems();
 }
 
 function renderItems(entries: ReaderListEntry[]): void {
-  currentItems = entries.flatMap((entry) => entry.kind === "standalone" ? [entry] : []);
   renderOverview(entries);
   itemList.replaceChildren();
 
@@ -924,7 +924,7 @@ function renderItems(entries: ReaderListEntry[]): void {
   }
 
   for (const entry of entries) {
-    itemList.append(entry.kind === "collection" ? collectionRow(entry) : itemRow(entry));
+    itemList.append(entry.kind === "collection" ? collectionRow(entry) : itemRow(entry, { detail: entry }));
   }
   updateBatchBar();
 }
@@ -1153,7 +1153,7 @@ function collectionRow(collection: ReaderListCollection): HTMLElement {
     members.hidden = !members.hidden;
     itemsButton.setAttribute("aria-expanded", String(!members.hidden));
     if (!members.hidden) {
-      void loadCollectionMembers(collection.collectionId, members, checkbox.checked);
+      void loadCollectionMembers(collection.collectionId, members);
     }
   });
   itemsButton.classList.add("collection-items-button", "item-slot-button");
@@ -1168,49 +1168,55 @@ function collectionRow(collection: ReaderListCollection): HTMLElement {
   if (focusCollectionId === collection.collectionId) {
     members.hidden = false;
     itemsButton.setAttribute("aria-expanded", "true");
-    void loadCollectionMembers(collection.collectionId, members, checkbox.checked);
+    void loadCollectionMembers(collection.collectionId, members);
   }
   return row;
 }
 
-async function loadCollectionMembers(collectionId: string, host: HTMLElement, selectedByParent: boolean): Promise<void> {
-  if (host.dataset.loaded === "true") return;
+async function loadCollectionMembers(collectionId: string, host: HTMLElement): Promise<void> {
+  if (host.dataset.loaded === "true" || host.dataset.loading === "true") return;
+  host.dataset.loading = "true";
   host.replaceChildren(emptyNode("Loading collection items..."));
   try {
     const detail = await loadCollectionDetail(collectionId);
+    if (!host.isConnected) return;
     const list = document.createElement("div");
     list.className = "collection-members-list";
-    const members = await Promise.all(detail.items.map(async (member) => {
-      if (!member.itemId) return { member, item: undefined };
-      const listedItem = currentItems.find((entry) => entry.itemId === member.itemId);
-      if (listedItem) return { member, item: listedItem };
-      try {
-        const response = await client.item(member.itemId);
-        return { member, item: response.item };
-      } catch {
-        return { member, item: undefined };
-      }
-    }));
-    for (const { member, item } of members) {
-      if (!member.itemId || !item) continue;
-      const nestedRow = itemRow(item, { nested: true, indexLabel: `[${member.orderIndex + 1}]` });
+    for (const member of detail.items) {
+      if (!member.itemId) continue;
+      const nestedRow = itemRow({
+        itemId: member.itemId,
+        title: member.displayTitle || member.title || member.pageTitle || member.normalizedUrl,
+        creators: member.creators ?? [],
+        language: member.language,
+        updatedAt: member.updatedAt,
+        activeDocId: member.docId,
+        sourceType: member.sourceType,
+        state: member.itemState ?? (member.docId ? "parsed" : "captured")
+      }, { orderIndex: member.orderIndex });
       const nestedCheckbox = nestedRow.querySelector<HTMLInputElement>(".item-checkbox");
       if (nestedCheckbox) {
-        nestedCheckbox.checked = selectedByParent;
+        nestedCheckbox.checked = host.dataset.parentSelected === "true";
       }
       list.append(nestedRow);
     }
     host.replaceChildren(list.children.length ? list : emptyNode("No reader items in this collection."));
     host.dataset.loaded = "true";
+    if (host.isConnected) updateBatchBar();
   } catch (error) {
-    host.replaceChildren(emptyNode(errorMessage(error)));
+    showLoadError(host, error, () => void loadCollectionMembers(collectionId, host));
+  } finally {
+    delete host.dataset.loading;
   }
 }
 
-function itemRow(item: KnowledgeItem, options?: { nested?: boolean; indexLabel?: string }): HTMLElement {
+type ItemRowSummary = Pick<KnowledgeItem, "itemId" | "title" | "subtitle" | "creators" | "language" | "updatedAt" | "state" | "activeDocId">
+  & Partial<Pick<KnowledgeItem, "sourceType">>;
+
+function itemRow(item: ItemRowSummary, options: { orderIndex?: number; detail?: KnowledgeItem }): HTMLElement {
   const row = document.createElement("article");
   row.className = "item-row";
-  if (options?.nested) {
+  if (options.orderIndex !== undefined) {
     row.classList.add("nested-item-row");
   }
 
@@ -1222,14 +1228,16 @@ function itemRow(item: KnowledgeItem, options?: { nested?: boolean; indexLabel?:
 
   const avatar = document.createElement("div");
   avatar.className = "item-avatar";
-  avatar.textContent = options?.indexLabel || sourceShortLabel(item.sourceType);
+  avatar.textContent = options.orderIndex !== undefined
+    ? `[${options.orderIndex + 1}]`
+    : item.sourceType ? sourceShortLabel(item.sourceType) : "";
 
   const body = document.createElement("div");
   body.className = "item-body";
   const kickerRow = document.createElement("div");
   kickerRow.className = "item-kicker-row";
+  if (item.sourceType) kickerRow.append(badge(sourceBadgeLabel(item.sourceType), "source"));
   kickerRow.append(
-    badge(sourceBadgeLabel(item.sourceType), "source"),
     badge(item.state === "parsed" ? "Reader Ready" : "Captured", item.state),
     item.activeDocId ? badge("Document", "doc") : badge("Raw Only", "raw")
   );
@@ -1244,11 +1252,25 @@ function itemRow(item: KnowledgeItem, options?: { nested?: boolean; indexLabel?:
 
   const actions = document.createElement("div");
   actions.className = "item-actions";
-  const details = itemDetails(item);
+  const requestClient = client;
+  let detailRequest: Promise<KnowledgeItem> | undefined;
+  const getDetail = () => {
+    detailRequest ??= requestClient.item(item.itemId).then(({ item }) => item).catch((error) => {
+      detailRequest = undefined;
+      throw error;
+    });
+    return detailRequest;
+  };
+  const details = document.createElement("div");
+  details.className = "item-details";
+  if (options.detail) details.append(itemDetails(options.detail));
   details.hidden = true;
   const detailsButton = button("i", "info-button", () => {
     details.hidden = !details.hidden;
     detailsButton.setAttribute("aria-expanded", String(!details.hidden));
+    if (!details.hidden && !options.detail) {
+      void loadItemPanel(details, getDetail, (fullItem) => [itemDetails(fullItem)]);
+    }
   });
   detailsButton.title = "Item details";
   detailsButton.setAttribute("aria-label", "Item details");
@@ -1264,7 +1286,7 @@ function itemRow(item: KnowledgeItem, options?: { nested?: boolean; indexLabel?:
   annotateButton.classList.add("item-slot-button");
   annotateButton.disabled = !item.activeDocId;
 
-  const more = itemMoreMenu(item);
+  const more = itemMoreMenu(getDetail, options.detail);
   actions.append(detailsButton, readButton, annotateButton, more);
   row.append(checkbox, avatar, body, actions, details);
   return row;
@@ -1320,8 +1342,6 @@ function renderOverview(entries: ReaderListEntry[]): void {
 }
 
 function itemDetails(item: KnowledgeItem): HTMLElement {
-  const wrapper = document.createElement("div");
-  wrapper.className = "item-details";
   const table = document.createElement("table");
   table.append(
     detailsRow("Title", displayTitle(item)),
@@ -1338,8 +1358,31 @@ function itemDetails(item: KnowledgeItem): HTMLElement {
     detailsRow("Updated", formatDate(item.updatedAt)),
     detailsRow("Parsed", item.parsedAt ? formatDate(item.parsedAt) : "-")
   );
-  wrapper.append(table);
-  return wrapper;
+  return table;
+}
+
+function showLoadError(host: HTMLElement, error: unknown, retry: () => void): void {
+  const message = emptyNode(errorMessage(error));
+  message.append(" ", button("Retry", "", retry));
+  host.replaceChildren(message);
+}
+
+async function loadItemPanel(
+  panel: HTMLElement,
+  getDetail: () => Promise<KnowledgeItem>,
+  render: (item: KnowledgeItem) => HTMLElement[]
+): Promise<void> {
+  if (panel.dataset.loaded === "true" || panel.dataset.loading === "true") return;
+  panel.dataset.loading = "true";
+  panel.replaceChildren(emptyNode("Loading item details..."));
+  try {
+    panel.replaceChildren(...render(await getDetail()));
+    panel.dataset.loaded = "true";
+  } catch (error) {
+    showLoadError(panel, error, () => void loadItemPanel(panel, getDetail, render));
+  } finally {
+    delete panel.dataset.loading;
+  }
 }
 
 function collectionDetails(collection: ReaderListCollection): HTMLElement {
@@ -1371,7 +1414,7 @@ function detailsRow(label: string, value: string): HTMLTableRowElement {
   return row;
 }
 
-function itemMoreMenu(item: KnowledgeItem): HTMLElement {
+function itemMoreMenu(getDetail: () => Promise<KnowledgeItem>, item?: KnowledgeItem): HTMLElement {
   const menu = document.createElement("details");
   menu.className = "more-menu";
   const summary = document.createElement("summary");
@@ -1381,11 +1424,18 @@ function itemMoreMenu(item: KnowledgeItem): HTMLElement {
   const panel = document.createElement("div");
   panel.className = "more-menu-panel";
 
-  panel.append(
+  const render = (item: KnowledgeItem) => [
     actionButton("Reparse", !["pdf", "epub", "markdown"].includes(item.sourceType), async () => reparseItem(item.itemId), menu),
     actionButton("Remove", false, async () => deleteItem(item, "remove"), menu),
     actionButton("Purge", false, async () => deleteItem(item, "purge"), menu, "danger-button")
-  );
+  ];
+  if (item) {
+    panel.append(...render(item));
+  } else {
+    menu.addEventListener("toggle", () => {
+      if (menu.open) void loadItemPanel(panel, getDetail, render);
+    });
+  }
   menu.append(panel);
   return menu;
 }
@@ -1599,7 +1649,11 @@ async function resolveCollectionItemIds(collectionId: string): Promise<string[]>
 function loadCollectionDetail(collectionId: string): Promise<CollectionDetail> {
   let detail = collectionDetailCache.get(collectionId);
   if (!detail) {
-    detail = client.collection(collectionId);
+    const request = client.collection(collectionId).catch((error) => {
+      if (collectionDetailCache.get(collectionId) === request) collectionDetailCache.delete(collectionId);
+      throw error;
+    });
+    detail = request;
     collectionDetailCache.set(collectionId, detail);
   }
   return detail;
@@ -1615,7 +1669,7 @@ function parseTags(value: string): string[] {
   return value.split(",").map((item) => item.trim()).filter(Boolean);
 }
 
-function displayTitle(item: KnowledgeItem): string {
+function displayTitle(item: Pick<KnowledgeItem, "title" | "subtitle" | "itemId">): string {
   return item.title || item.subtitle || item.itemId;
 }
 

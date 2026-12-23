@@ -322,6 +322,8 @@ interface ContextOptions extends SearchOptions {
 interface CollectionItemDetail extends CollectionItem {
   creators?: string[];
   language?: string;
+  sourceType?: KnowledgeItem["sourceType"];
+  itemState?: KnowledgeItem["state"];
 }
 
 export interface TranslationRecord {
@@ -2251,6 +2253,8 @@ export class KnowledgeStore {
         'saved' AS state,
         i.creators_json,
         i.language,
+        i.source_type,
+        i.state AS item_state,
         cm.created_at,
         i.updated_at
       FROM collection_memberships cm
@@ -2272,6 +2276,8 @@ export class KnowledgeStore {
       state: string;
       creators_json: string | null;
       language: string | null;
+      source_type: ItemRow["source_type"] | null;
+      item_state: ItemRow["state"] | null;
       created_at: string;
       updated_at: string | null;
     })[];
@@ -2293,6 +2299,8 @@ export class KnowledgeStore {
         state: row.state as BatchItemState,
         creators: safeJsonArray(row.creators_json ?? "[]"),
         language: row.language ?? undefined,
+        sourceType: row.source_type ? knowledgeItemSourceType(row.source_type) : undefined,
+        itemState: row.item_state ? knowledgeItemState(row.item_state) : undefined,
         createdAt: row.created_at,
         updatedAt: row.updated_at ?? row.created_at
       };
@@ -4612,6 +4620,14 @@ export class KnowledgeStore {
 
 // ── Standalone functions ────────────────────────────────────────────────────
 
+function knowledgeItemSourceType(sourceType: ItemRow["source_type"]): KnowledgeItem["sourceType"] {
+  return sourceType === "virtual_collection" ? "url" : sourceType;
+}
+
+function knowledgeItemState(state: ItemRow["state"]): KnowledgeItem["state"] {
+  return state === "empty" || state === "captured" ? "captured" : "parsed";
+}
+
 function toKnowledgeItem(
   row: ItemRow,
   extras: {
@@ -4625,7 +4641,7 @@ function toKnowledgeItem(
 ): KnowledgeItem {
   return {
     itemId: row.item_id,
-    sourceType: row.source_type === "virtual_collection" ? "url" : row.source_type,
+    sourceType: knowledgeItemSourceType(row.source_type),
     identityHash: row.identity_key ?? "",
     activeRawdocId: row.active_capture_id ?? "",
     activeDocId: row.active_doc_id ?? undefined,
@@ -4641,7 +4657,7 @@ function toKnowledgeItem(
     language: row.language ?? undefined,
     tags: safeJsonArray(row.tags_json),
     category: row.category,
-    state: row.state === "empty" ? "captured" : row.state === "stale" || row.state === "archived" ? "parsed" : row.state,
+    state: knowledgeItemState(row.state),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     parsedAt: row.parsed_at ?? undefined,

@@ -423,9 +423,12 @@ export interface CollectionDetail {
     rawdocId?: string;
     title?: string;
     pageTitle?: string;
+    displayTitle?: string;
     orderIndex: number;
     source?: string;
     state: string;
+    sourceType?: KnowledgeSourceType;
+    itemState?: KnowledgeItem["state"];
     creators?: string[];
     language?: string;
     updatedAt: string;
