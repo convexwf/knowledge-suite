@@ -8,29 +8,41 @@
   </head>
   <body>
     <div class="anno-layout">
-      <nav class="anno-nav">
-        <div class="anno-nav-header">
-          <button id="back-to-items" type="button">← Back</button>
-          <div class="anno-nav-header-copy">
-            <h2>Annotations</h2>
-            <p class="anno-nav-copy">Browse notes, highlights, todos, and AI summaries across saved documents.</p>
-          </div>
-        </div>
-        <section class="anno-nav-stats" aria-label="Annotation overview">
-          <article class="anno-nav-stat">
-            <span class="anno-nav-stat-label">Documents</span>
-            <strong id="anno-doc-count" class="anno-nav-stat-value">0</strong>
-          </article>
-          <article class="anno-nav-stat">
-            <span class="anno-nav-stat-label">Annotations</span>
-            <strong id="anno-total-count" class="anno-nav-stat-value">0</strong>
-          </article>
-        </section>
-        <div id="anno-nav-list" class="anno-nav-list" role="listbox"></div>
+      <nav class="anno-nav" aria-label="Annotated documents">
+        <header class="anno-nav-header">
+          <button id="back-to-items" type="button">← Library</button>
+          <h1>Annotations</h1>
+          <p id="anno-nav-count" class="anno-muted"></p>
+          <input id="anno-doc-search" type="search" aria-label="Search documents" placeholder="Search documents" />
+        </header>
+        <div id="anno-nav-list" class="anno-nav-list"></div>
       </nav>
       <main class="anno-detail" id="anno-detail">
-        <div class="anno-detail-empty">
-          Select a document from the left to view its annotations.
+        <div class="anno-workspace">
+          <p class="anno-empty" id="anno-workspace-status" role="status">Loading annotated documents…</p>
+          <section id="anno-document" aria-labelledby="anno-title" hidden>
+            <header class="anno-detail-header">
+              <div>
+                <h2 id="anno-title"></h2>
+                <p class="anno-muted" id="anno-document-count"></p>
+              </div>
+              <div class="anno-actions">
+                <button type="button" class="anno-primary" id="anno-open-reader">Open in Reader</button>
+                <details class="anno-menu" id="anno-document-menu">
+                  <summary aria-label="Document actions">⋯</summary>
+                  <div class="anno-menu-content">
+                    <button type="button" class="anno-danger" id="anno-delete-all">Delete all annotations</button>
+                  </div>
+                </details>
+              </div>
+            </header>
+            <div class="anno-toolbar">
+              <input id="anno-search" type="search" aria-label="Search annotations" placeholder="Search notes and quotes" />
+              <div id="anno-filter" class="anno-filter" role="group" aria-label="Annotation type"></div>
+            </div>
+            <p class="anno-empty" id="anno-empty" role="status" hidden></p>
+            <div class="anno-list" id="anno-list"></div>
+          </section>
         </div>
       </main>
     </div>

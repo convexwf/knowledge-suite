@@ -659,7 +659,8 @@ export function createKnowledgeApiClient(settings: ExtensionSettings, category =
       settings.token,
       "POST",
       `/api/items/${encodeURIComponent(itemId)}/annotations`,
-      annotation,
+      // Older snapshots expose unset optional SQLite columns as null.
+      Object.fromEntries(Object.entries(annotation).filter(([, value]) => value !== null)),
       { ...options, expectedUpdatedAt }
     ),
     deleteItemAnnotation: (itemId, annotationId, expectedUpdatedAt) => request<AnnotationDeleteResult>(

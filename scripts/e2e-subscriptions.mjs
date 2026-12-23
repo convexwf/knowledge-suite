@@ -246,7 +246,7 @@ try {
   const draft = reader.locator(".annotation-editor-input");
   await draft.fill("Keep my draft");
   await overview.bringToFront();
-  await overview.getByRole("button", { name: "Todo 1" }).click();
+  await overview.getByRole("button", { name: "Todo 1", exact: true }).click();
   const converted = { ...annotation, type: "note", note: "Persisted remote note" };
   await write(base + "/annotations", "POST", converted);
   await note(reader, ".anno-item-body", converted.note);
@@ -255,13 +255,13 @@ try {
   const lateBootstrap = reader.waitForResponse(r => r.url().includes("/bootstrap?"));
   release.resolve();
   await lateBootstrap;
-  await overview.getByRole("button", { name: "Todo 0" }).waitFor();
+  await overview.getByRole("button", { name: "Todo 0", exact: true }).waitFor();
   assert.equal(await overview.locator(".anno-card").count(), 0);
   const conversionToast = toast(overview, "1 条 Todo 已转为 Note");
   await conversionToast.waitFor();
   assert.equal(await overview.locator("html").getAttribute("data-theme"), "dark");
   const darkContrast = await checkContrast(conversionToast);
-  await overview.getByRole("button", { name: "Note 1" }).click();
+  await overview.getByRole("button", { name: "Note 1", exact: true }).click();
   await note(overview, ".anno-card", converted.note);
   assert.equal(await draft.inputValue(), "Keep my draft");
   assert.ok(await reader.locator(".annotation-editor-save").isDisabled());
@@ -397,6 +397,74 @@ try {
   await reader.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await note(reader, "#reader-content", "This item was removed");
   console.log("Passed subscription E2E: reader, overview, draft conflict, language, position, cache, ETag, restart, replacement, deletion, disabled translations and legacy fallback");
+
+  const workspace = await write("/api/import/structured", "POST", {
+    ...book, itemId: "annotation-workspace", title: "Annotation workspace",
+    url: "https://example.org/annotation-workspace"
+  });
+  const workspaceId = workspace.knowledgeItem.itemId;
+  const workspaceDoc = workspace.document.doc_id;
+  const source = workspace.document.sections.find(section => section.content?.includes("Source paragraph 20."));
+  const stamp = new Date().toISOString();
+  const multiline = "First line\nSecond line\n\nAnother paragraph <em>as text</em>";
+  const workspaceNote = {
+    annotation_id: crypto.randomUUID(), type: "note", doc_id: workspaceDoc, section_id: source.section_id,
+    note: multiline, text_ref: "Source paragraph 20.", created_at: stamp, updated_at: stamp
+  };
+  const notePath = `/api/documents/${workspaceDoc}/annotations`;
+  await write(notePath, "POST", workspaceNote);
+  const workspaceTodo = { ...workspaceNote, annotation_id: crypto.randomUUID(), type: "todo", status: "open", note: "Follow up later" };
+  await write(notePath, "POST", workspaceTodo);
+  await overview.goto(`${ext}/annotations.html?${new URLSearchParams({ category: "bot", itemId: workspaceId })}`);
+  await overview.bringToFront();
+  const card = overview.locator(`[data-annotation-id="${workspaceNote.annotation_id}"]`);
+  const body = card.locator(".anno-card-body");
+  await body.waitFor();
+  assert.equal(await body.innerText(), multiline);
+  assert.equal(await body.evaluate(node => getComputedStyle(node).whiteSpace), "pre-wrap");
+  assert.equal(await body.locator("em").count(), 0, "note HTML stays literal");
+  const docSearch = overview.getByRole("searchbox", { name: "Search documents" });
+  await docSearch.fill("No matching title");
+  await overview.getByText("No matching documents.", { exact: true }).waitFor();
+  await docSearch.fill("workspace");
+  assert.equal(await overview.locator(".anno-nav-item").count(), 1);
+
+  const find = overview.getByRole("searchbox", { name: "Search annotations" });
+  await find.fill("paragraph 20");
+  await card.waitFor();
+  await find.fill("No matching note");
+  await overview.getByText("No annotations match these filters.", { exact: true }).waitFor();
+  await find.fill("");
+  await overview.getByRole("button", { name: "Open todos 1", exact: true }).click();
+  assert.equal(await card.count(), 0);
+  await overview.getByRole("checkbox", { name: "Open" }).check();
+  await overview.getByRole("button", { name: "Open todos 0", exact: true }).waitFor();
+  await overview.getByRole("button", { name: "All 2", exact: true }).click();
+
+  await card.getByRole("button", { name: "Edit", exact: true }).click();
+  const edited = multiline + "\n\nSaved with its paragraph breaks.";
+  const editor = card.getByRole("textbox", { name: "Edit annotation text" });
+  assert.equal(await editor.inputValue(), multiline);
+  await editor.fill(edited);
+  const editResponse = overview.waitForResponse(response => response.request().method() === "POST"
+    && new URL(response.url()).pathname === `/api/items/${encodeURIComponent(workspaceId)}/annotations`);
+  await card.getByRole("button", { name: "Save", exact: true }).click();
+  const editResult = await editResponse;
+  assert.ok(editResult.ok(), await editResult.text());
+  await note(overview, ".anno-card-body", "Saved with its paragraph breaks.");
+  assert.equal((await write(notePath, "GET")).annotations.find(a => a.annotation_id === workspaceNote.annotation_id).note, edited);
+  await card.getByRole("button", { name: "Copy", exact: true }).click();
+  await toast(overview, "Copied").waitFor();
+  assert.equal(await overview.getByRole("button", { name: "Delete all annotations", exact: true }).isVisible(), false);
+  await card.getByRole("button", { name: "Go to source", exact: true }).click();
+  await reader.waitForURL(url => url.searchParams.get("annotationId") === workspaceNote.annotation_id);
+  const focused = reader.locator(`mark[data-annotation-id="${workspaceNote.annotation_id}"].annotation-source-focus`);
+  await focused.waitFor();
+  assert.ok(await focused.evaluate(node => {
+    const box = node.getBoundingClientRect();
+    return box.top > 0 && box.bottom < innerHeight;
+  }), "linked annotation is in the viewport");
+  console.log("Passed annotation workspace E2E: multiline text, search, open todos, edit, copy and source navigation.");
 } finally {
   await context?.close();
   await app?.close();

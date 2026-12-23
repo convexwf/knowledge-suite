@@ -81,6 +81,9 @@ const query = new URLSearchParams(globalThis.location.search);
 const category = query.get("category") || "default";
 let client = createKnowledgeApiClient(settings, category);
 const itemId = query.get("itemId") || undefined;
+const requestedAnnotationId = query.get("annotationId");
+let annotationJumpPending = Boolean(requestedAnnotationId);
+let annotationJumpFound = false;
 let currentItemId = itemId || "";
 let currentMarkdown = "";
 let currentDocument: KnowledgeDocument | undefined;
@@ -363,6 +366,13 @@ async function loadReader(): Promise<void> {
     showReaderPlaceholder(error instanceof Error ? error.message : String(error));
     showReaderCacheStatus("Could not load this item.");
     exportButton.disabled = true;
+  } finally {
+    if (generation === readerLoadGeneration && annotationJumpPending) {
+      annotationJumpPending = false;
+      if (!readerUserInteracted && !annotationJumpFound && currentDocument) {
+        feedback.show("The original annotation location is unavailable.", "warning");
+      }
+    }
   }
 }
 
@@ -493,14 +503,35 @@ async function applyReaderBootstrap(
   }
 
   renderMetadata(currentItem, currentDocument, currentRawdoc);
-  await renderReaderDocument(currentDocument, restoreSectionId);
+  const annotations = currentReaderBootstrap?.annotations ?? [];
+  const targetAnnotation = annotationJumpPending && !readerUserInteracted
+    ? annotations.find(annotation => annotation.annotation_id === requestedAnnotationId && !annotation.orphaned)
+    : undefined;
+  const targetSection = targetAnnotation && currentDocument.sections.some(section => section.section_id === targetAnnotation.section_id)
+    ? targetAnnotation.section_id : undefined;
+  await renderReaderDocument(currentDocument, targetSection ? undefined : restoreSectionId);
   if (generation !== readerLoadGeneration) return;
   if (bootstrap.outline) renderOutline(bootstrap.outline);
   else outlineOutput.replaceChildren(documentCreate("span", "No outline available"));
   applyAnnotations(currentReaderBootstrap?.annotations ?? []);
   exportButton.disabled = false;
   applyTranslations();
+  if (annotationJumpPending && !readerUserInteracted) {
+    annotationJumpFound = Boolean(targetSection && revealAnnotationSource(targetSection));
+  }
   void loadCollectionContext(collectionIdsForCurrentItem);
+}
+
+function revealAnnotationSource(sectionId: string): boolean {
+  const mark = requestedAnnotationId && contentOutput.querySelector<HTMLElement>(
+    `mark[data-annotation-id="${cssEscape(requestedAnnotationId)}"]`
+  );
+  const target = mark || sectionElementIndex.get(sectionId);
+  if (!target) return false;
+  target.scrollIntoView({ block: "center", behavior: "instant" });
+  target.classList.add("annotation-source-focus");
+  globalThis.setTimeout(() => target.classList.remove("annotation-source-focus"), 2400);
+  return true;
 }
 
 function showReaderCacheStatus(message: string): void {
