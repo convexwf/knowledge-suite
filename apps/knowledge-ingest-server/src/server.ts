@@ -65,6 +65,7 @@ import { RemoteSuiteClient } from "./sync/remote.js";
 import { DailySyncScheduler, SyncBusyError, SyncRunner } from "./sync/runner.js";
 import { buildZipArchive } from "./zip.js";
 import { buildAnnotationContext } from "./annotation-context.js";
+import { registerReadingActivity } from "./reading-activity-routes.js";
 
 function matchesEtag(header: string | string[] | undefined, etag: string): boolean {
   const value = Array.isArray(header) ? header.join(",") : header;
@@ -296,6 +297,11 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
       return;
     }
 
+    if (path === "/api/reading-activity/events" || path === "/api/reading-activity/stats") {
+      done();
+      return;
+    }
+
     const queryCategory = (request.query as { category?: unknown } | undefined)?.category;
     const bodyCategory = (request.body as { category?: unknown } | undefined)?.category;
     const requestedCategory = typeof bodyCategory === "string"
@@ -314,6 +320,7 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
   });
 
   changeEvents.register(app, Boolean(translationService), () => stores.currentCategory);
+  registerReadingActivity(app, config.storeRoot, stores);
 
   app.get("/api/health", async () => ({
     ok: true,

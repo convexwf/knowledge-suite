@@ -15,6 +15,8 @@ import { stripSectionAnchors } from "./markdown-utils.js";
 import { renderDocument, renderTranslationPart } from "./reader-renderer.js";
 import { groupTranslationParts, type TranslationDisplayGroup } from "./translation-layout.js";
 import { buildSectionElementIndex, sectionIdAtReadingLine } from "./reader-progress.js";
+import { ReadingActivityCapture } from "./reading-activity-capture.js";
+import { ReadingActivityQueue } from "./reading-activity-queue.js";
 import { collectSectionIds, nearestOutlineTarget } from "./reader-outline-sync.js";
 import { getSettings, setActiveServerProfile } from "./settings.js";
 import { bindThemeModePreference } from "./theme.js";
@@ -30,6 +32,7 @@ import {
   getReaderCacheScope,
   getReaderItemCacheKey,
   getReaderProgressCacheKey,
+  getReaderServerScope,
   getReaderTranslationCacheKey,
   putCachedAsset,
   putCachedProgress,
@@ -148,6 +151,10 @@ let readingProgressTimer: number | undefined;
 let lastPersistedReadingSectionId: string | null = null;
 let readingProgressRevision = 0;
 let readingProgressWriteQueue: Promise<void> = Promise.resolve();
+let readingActivityCapture: ReadingActivityCapture | undefined;
+const readingActivityQueue = new ReadingActivityQueue(
+  getReaderServerScope(settings), client.uploadReadingActivity, (message) => feedback.show(message, "warning")
+);
 
 renderServerProfileOptions(serverProfileSelect, settings);
 
@@ -159,6 +166,8 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "local") return;
   if (hasServerProfileChange(changes)) {
     ++readerLoadGeneration;
+    stopReadingActivity();
+    readingActivityQueue.dispose();
     stopReaderSubscription();
     void reloadServerProfile();
   } else if (changes.translationTargetLang) {
@@ -178,6 +187,7 @@ bottomBackButton.addEventListener("click", () => {
 });
 
 topButton.addEventListener("click", () => {
+  readingActivityCapture?.suppressForJump();
   globalThis.scrollTo({ top: 0, behavior: "smooth" });
 });
 
@@ -519,6 +529,7 @@ async function applyReaderBootstrap(
   if (annotationJumpPending && !readerUserInteracted) {
     annotationJumpFound = Boolean(targetSection && revealAnnotationSource(targetSection));
   }
+  readingActivityCapture?.start();
   void loadCollectionContext(collectionIdsForCurrentItem);
 }
 
@@ -528,6 +539,7 @@ function revealAnnotationSource(sectionId: string): boolean {
   );
   const target = mark || sectionElementIndex.get(sectionId);
   if (!target) return false;
+  readingActivityCapture?.suppressForJump();
   target.scrollIntoView({ block: "center", behavior: "instant" });
   target.classList.add("annotation-source-focus");
   globalThis.setTimeout(() => target.classList.remove("annotation-source-focus"), 2400);
@@ -549,6 +561,17 @@ function showReaderCacheStatus(message: string): void {
 
 async function renderReaderDocument(documentModel: KnowledgeDocument, restoreSectionId?: string): Promise<void> {
   const generation = readerLoadGeneration;
+  let capture = readingActivityCapture;
+  if (capture?.subject.docId === documentModel.doc_id && capture.subject.itemId === currentItemId) {
+    capture.rebind();
+  } else {
+    stopReadingActivity();
+    capture = new ReadingActivityCapture(
+      { category, itemId: currentItemId, docId: documentModel.doc_id }, contentOutput,
+      (event) => void readingActivityQueue.record(event)
+    );
+    readingActivityCapture = capture;
+  }
   readingProgressReady = false;
   if (readingProgressTimer !== undefined) {
     globalThis.clearTimeout(readingProgressTimer);
@@ -568,6 +591,7 @@ async function renderReaderDocument(documentModel: KnowledgeDocument, restoreSec
     },
     resolveAssetUrl: (sourceUrl) => client.githubAssetBlobUrl(sourceUrl),
     registerObjectUrl: (url) => objectUrls.add(url),
+    onSourceSection: (section, index, blocks) => capture.register(section, index, blocks),
     onDiagnostic: (diagnostic) => console.warn("[Reader] section diagnostic", diagnostic)
   });
   if (generation !== readerLoadGeneration) return;
@@ -1016,6 +1040,7 @@ function hasOutlineTarget(target: string): boolean {
 }
 
 function scrollToOutlineTarget(target: string): void {
+  readingActivityCapture?.suppressForJump();
   if (target === "top") {
     globalThis.scrollTo({ top: 0, behavior: "smooth" });
     return;
@@ -1111,8 +1136,14 @@ function renderOutline(outline: DocumentOutlineResult): void {
 }
 
 function showReaderPlaceholder(message: string): void {
+  stopReadingActivity();
   contentOutput.replaceChildren(messageNode(message));
   outlineOutput.replaceChildren();
+}
+
+function stopReadingActivity(): void {
+  readingActivityCapture?.dispose();
+  readingActivityCapture = undefined;
 }
 
 function messageNode(message: string): HTMLElement {
@@ -1988,7 +2019,10 @@ function renderAnnotationSidebar(): void {
     item.title = body || "Click to scroll";
     item.addEventListener("click", () => {
       const el = contentOutput.querySelector(`[data-section-id="${anno.section_id}"]`);
-      if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (el) {
+        readingActivityCapture?.suppressForJump();
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
     });
 
     item.innerHTML = `

@@ -1,3 +1,6 @@
+import type {
+  ReadingActivityEvent, ReadingActivityQuery, ReadingActivityResult, ReadingActivityStats
+} from "@uknowledge/knowledge-schema";
 import {
   Annotation,
   AnnotationContext,
@@ -117,6 +120,8 @@ export interface KnowledgeApiClient {
   item(itemId: string): Promise<KnowledgeItemDetailResult>;
   readerBootstrap(itemId: string, etag?: string, signal?: AbortSignal): Promise<ConditionalApiResponse<ReaderBootstrapResult>>;
   updateReadingProgress(itemId: string, sectionId: string | null, expectedRevision: number): Promise<ReadingProgressUpdateResult>;
+  uploadReadingActivity(events: ReadingActivityEvent[]): Promise<{ results: ReadingActivityResult[] }>;
+  readingActivityStats(query: ReadingActivityQuery, signal?: AbortSignal): Promise<ReadingActivityStats>;
   importEpub(body: {
     file: File;
     sourceUri?: string;
@@ -211,6 +216,19 @@ export function createKnowledgeApiClient(settings: ExtensionSettings, category =
   };
 
   return {
+    uploadReadingActivity: (events) => request(
+      baseUrl, settings.token, "POST", "/api/reading-activity/events",
+      { schemaVersion: 1, events }, { timeoutMs: settings.requestTimeoutMs }
+    ),
+    readingActivityStats: ({ from, to, timeZone, bucket, offset, limit, category }, signal) => {
+      const params = new URLSearchParams({
+        from: String(from), to: String(to), timeZone, bucket, offset: String(offset), limit: String(limit)
+      });
+      if (category) params.set("category", category);
+      return request(baseUrl, settings.token, "GET", `/api/reading-activity/stats?${params}`, undefined, {
+        timeoutMs: settings.requestTimeoutMs, signal
+      });
+    },
     health: () => request<HealthResult>(baseUrl, settings.token, "GET", "/api/health", undefined, options),
     scanStore: () => request<StoreMaintenanceScan>(
       baseUrl,
@@ -803,10 +821,16 @@ async function request<T>(
         if (error instanceof ReadingProgressConflictError) throw error;
       }
     }
-    throw new Error(`${response.status} ${response.statusText}: ${responseText}`);
+    throw new ApiRequestError(response.status, response.statusText, responseText);
   }
 
   return response.json() as Promise<T>;
+}
+
+export class ApiRequestError extends Error {
+  constructor(readonly status: number, statusText: string, responseText: string) {
+    super(`${status} ${statusText}: ${responseText}`);
+  }
 }
 
 export class ReadingProgressConflictError extends Error {

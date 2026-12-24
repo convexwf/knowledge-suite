@@ -25,7 +25,7 @@
     "capture": "node scripts/capture-ext.mjs",
     "search:reindex": "npm run build -w @uknowledge/knowledge-schema && npm run build -w @uknowledge/knowledge-ingest-server && node scripts/reindex-search.mjs",
     "dev:server": "npm run dev -w @uknowledge/knowledge-ingest-server",
-    "build:extension": "npm run build -w @uknowledge/knowledge-web-clipper"
+    "build:extension": "npm run build -w @uknowledge/knowledge-schema && npm run build -w @uknowledge/knowledge-web-clipper"
   },
   "devDependencies": {
     "@types/chrome": "^0.0.270",

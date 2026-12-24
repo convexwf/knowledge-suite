@@ -1,13 +1,16 @@
 import type { AnnotationContext, ExtensionSettings, ReaderBootstrapResult, ReadingProgressSnapshot, TranslationBundleResponse } from "./types.js";
+import type { ReadingActivityEvent } from "@uknowledge/knowledge-schema";
 
 const DATABASE_NAME = "knowledge-suite-reader-cache";
-const DATABASE_VERSION = 3;
+const DATABASE_VERSION = 4;
 const LIST_STORE = "lists";
 const ITEM_STORE = "items";
 const PROGRESS_STORE = "progress";
 const ASSET_STORE = "assets";
 const TRANSLATION_STORE = "translations";
 const ANNOTATION_CONTEXT_STORE = "annotation-contexts";
+const ACTIVITY_QUEUE_STORE = "reading-activity-queue";
+const ACTIVITY_FAILED_STORE = "reading-activity-failed";
 const MAX_ANNOTATION_CONTEXTS = 100;
 const MAX_LIST_SNAPSHOTS = 20;
 export const MAX_CACHED_READER_ITEMS = 10;
@@ -60,9 +63,50 @@ interface CachedAsset {
 let databasePromise: Promise<IDBDatabase> | undefined;
 
 export function getReaderCacheScope(settings: ExtensionSettings, category: string): string {
+  return `${getReaderServerScope(settings)}|${category}`;
+}
+
+export function getReaderServerScope(settings: ExtensionSettings): string {
   const profile = settings.profiles.find((candidate) => candidate.id === settings.activeProfileId);
   const serverUrl = (profile?.serverUrl ?? settings.serverUrl).trim().replace(/\/+$/u, "");
-  return `${settings.activeProfileId}|${serverUrl}|${category}`;
+  return `${settings.activeProfileId}|${serverUrl}`;
+}
+
+export async function enqueueReadingActivity(scope: string, event: ReadingActivityEvent): Promise<void> {
+  const db = await openDatabase();
+  const transaction = db.transaction(ACTIVITY_QUEUE_STORE, "readwrite");
+  transaction.objectStore(ACTIVITY_QUEUE_STORE).put({ key: event.eventId, scope, queuedAt: Date.now(), event });
+  await activityTransactionDone(transaction);
+}
+
+export async function readPendingActivity(scope: string): Promise<ReadingActivityEvent[]> {
+  const db = await openDatabase();
+  const transaction = db.transaction(ACTIVITY_QUEUE_STORE, "readonly");
+  const range = IDBKeyRange.bound([scope, 0], [scope, Number.MAX_SAFE_INTEGER]);
+  const request = transaction.objectStore(ACTIVITY_QUEUE_STORE).index("by-scope-time").getAll(range, 100);
+  await activityTransactionDone(transaction);
+  return (request.result as Array<{ event: ReadingActivityEvent }>).map(({ event }) => event);
+}
+
+export async function settleReadingActivity(
+  scope: string, events: Array<{ event: ReadingActivityEvent; reason?: string }>
+): Promise<void> {
+  const db = await openDatabase();
+  const transaction = db.transaction([ACTIVITY_QUEUE_STORE, ACTIVITY_FAILED_STORE], "readwrite");
+  const pending = transaction.objectStore(ACTIVITY_QUEUE_STORE);
+  const failed = transaction.objectStore(ACTIVITY_FAILED_STORE);
+  for (const { event, reason } of events) {
+    if (reason) failed.put({ key: event.eventId, scope, event, reason, rejectedAt: Date.now() });
+    pending.delete(event.eventId);
+  }
+  await activityTransactionDone(transaction);
+}
+
+function activityTransactionDone(transaction: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(transaction.error ?? new Error("Reading activity transaction aborted."));
+  });
 }
 
 export function getReaderItemCacheKey(scope: string, itemId: string): string {
@@ -289,6 +333,11 @@ function openDatabase(): Promise<IDBDatabase> {
         if (!database.objectStoreNames.contains(storeName)) {
           database.createObjectStore(storeName, { keyPath: "key" });
         }
+      }
+      if (!database.objectStoreNames.contains(ACTIVITY_QUEUE_STORE)) {
+        database.createObjectStore(ACTIVITY_QUEUE_STORE, { keyPath: "key" })
+          .createIndex("by-scope-time", ["scope", "queuedAt"]);
+        database.createObjectStore(ACTIVITY_FAILED_STORE, { keyPath: "key" });
       }
     };
     request.onsuccess = () => {

@@ -5,3 +5,5 @@ export * from "./storage.js";
 export * from "./annotation.js";
 export * from "./translation.js";
 export * from "./utils.js";
+export * from "./reading-activity.js";
+export * from "./reading-activity-text.js";

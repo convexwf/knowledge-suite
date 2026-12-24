@@ -1,0 +1,364 @@
+@import url("./styles/tokens.css");
+@import url("./styles/base.css");
+
+:root {
+  --chart-height: 132px;
+}
+
+body {
+  min-height: 100vh;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.stats-shell {
+  width: min(1080px, 100% - 40px);
+  margin: 0 auto;
+  padding: 34px 0 48px;
+}
+
+.page-heading,
+.section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.page-heading {
+  margin-bottom: 22px;
+}
+
+.page-heading h1 {
+  margin: 8px 0 0;
+  font-size: clamp(26px, 4vw, 34px);
+}
+
+.back-link,
+.library-name,
+.section-note,
+.filter-feedback,
+.details-status,
+.pagination {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.back-link:hover,
+td a:hover {
+  text-decoration: underline;
+}
+
+.library-name {
+  max-width: 45%;
+  overflow-wrap: anywhere;
+}
+
+.panel {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-soft);
+}
+
+.filters,
+.custom-range {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.filters {
+  padding: 15px 18px;
+}
+
+.filters label {
+  display: grid;
+  gap: 5px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.filters input,
+.filters select {
+  background: var(--bg-panel-strong);
+  font-size: 14px;
+}
+
+.apply-button {
+  color: var(--text-inverse);
+  background: var(--accent-primary-strong);
+}
+
+:root[data-theme="dark"] .apply-button {
+  color: var(--bg-app);
+}
+
+.filter-feedback {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
+
+.error {
+  margin: 4px 0 0;
+  color: var(--state-danger-fg);
+}
+
+.load-state {
+  margin-top: 16px;
+  padding: 30px 22px;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.load-state p {
+  margin: 0;
+}
+
+.load-state button {
+  margin-top: 12px;
+}
+
+.results {
+  display: grid;
+  gap: 16px;
+  margin-top: 16px;
+}
+
+.totals {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.metric {
+  padding: 15px 18px 14px;
+  border-inline-start: 3px solid var(--accent-primary);
+}
+
+.metric-blocks {
+  border-inline-start-color: var(--accent-warm);
+}
+
+.metric h2,
+.section-heading h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.metric p {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  margin: 5px 0 0;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.metric strong {
+  color: var(--text-strong);
+  font-size: clamp(22px, 5vw, 34px);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.trend-panel,
+.details-panel {
+  min-width: 0;
+  padding: 18px;
+}
+
+.section-note {
+  margin: 4px 0 0;
+}
+
+.metric-switch {
+  display: flex;
+  padding: 3px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-soft);
+}
+
+.metric-switch button {
+  min-height: 29px;
+  padding: 3px 10px;
+  border: 0;
+  background: transparent;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.metric-switch button[aria-pressed="true"] {
+  color: var(--accent-link);
+  background: var(--bg-panel-strong);
+  box-shadow: var(--shadow-soft);
+}
+
+.chart {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 17px;
+}
+
+.chart-scale {
+  position: relative;
+  min-width: 36px;
+  height: var(--chart-height);
+  color: var(--text-muted);
+  font-size: 11px;
+  text-align: right;
+}
+
+.chart-scale span {
+  position: absolute;
+  inset-inline-end: 0;
+  transform: translateY(50%);
+}
+
+.chart-scroll,
+.table-scroll {
+  overflow-x: auto;
+}
+
+.trend-bars {
+  --bar-color: var(--accent-primary);
+  display: grid;
+  grid-template-columns: repeat(var(--bucket-count, 1), minmax(12px, 1fr));
+  column-gap: 4px;
+  min-width: calc(var(--bucket-count, 1) * 16px);
+  min-height: calc(var(--chart-height) + 26px);
+  background: repeating-linear-gradient(
+    to bottom, var(--border-subtle) 0 1px, transparent 1px 50%
+  ) 0 0 / 100% var(--chart-height) no-repeat;
+}
+
+.trend-bars[data-metric="readBlocks"] {
+  --bar-color: var(--accent-warm);
+}
+
+.trend-bar {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  min-height: 0;
+  height: var(--chart-height);
+  border: 0;
+  border-bottom: 1px solid var(--border-strong);
+  border-radius: 3px 3px 0 0;
+  padding: 0 3px;
+  background: transparent;
+}
+
+.trend-bar:hover,
+.trend-bar:focus-visible,
+.trend-bar[aria-pressed="true"] {
+  transform: none;
+  background: var(--bg-accent-soft);
+  box-shadow: none;
+}
+
+.trend-bar:focus-visible {
+  outline-offset: -2px;
+}
+
+.bar-fill {
+  width: min(100%, 36px);
+  border-radius: 3px 3px 0 0;
+  background: var(--bar-color);
+  pointer-events: none;
+}
+
+.bar-fill.is-empty {
+  background: var(--border-strong);
+}
+
+.bar-label {
+  position: absolute;
+  top: 100%;
+  z-index: 1;
+  margin-top: 4px;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.trend-bar:first-child .bar-label {
+  inset-inline-start: 0;
+}
+
+table {
+  margin-top: 12px;
+  width: 100%;
+  min-width: 420px;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+th,
+td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: start;
+}
+
+th {
+  color: var(--text-muted);
+  background: var(--bg-soft);
+  font-size: 13px;
+}
+
+th:nth-child(n + 3),
+td:nth-child(n + 3) {
+  text-align: end;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+td:first-child {
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+
+td a {
+  color: var(--accent-link);
+}
+
+.details-status {
+  margin: 15px 0 0;
+}
+
+.pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+@media (max-width: 520px) {
+  .stats-shell {
+    width: calc(100% - 24px);
+    padding-top: 20px;
+  }
+
+  .trend-panel,
+  .details-panel,
+  .metric,
+  .filters {
+    padding: 12px;
+  }
+
+  .totals {
+    gap: 8px;
+  }
+}

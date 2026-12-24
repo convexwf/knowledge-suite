@@ -72,6 +72,7 @@ const itemList = mustGet<HTMLElement>("item-list");
 const pagination = mustGet<HTMLElement>("pagination");
 const refreshButton = mustGet<HTMLButtonElement>("refresh-items");
 const settingsButton = mustGet<HTMLButtonElement>("open-settings");
+const readingStatsButton = mustGet<HTMLButtonElement>("open-reading-stats");
 const serverProfileSelect = mustGet<HTMLSelectElement>("server-profile");
 const sourceFilterBar = mustGet<HTMLElement>("source-filter");
 const categoryFilterBar = mustGet<HTMLElement>("category-filter");
@@ -141,6 +142,10 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === "local" && hasServerProfileChange(changes)) {
     void reloadServerProfile();
   }
+});
+
+readingStatsButton.addEventListener("click", () => {
+  globalThis.location.assign("reading-stats.html");
 });
 
 settingsButton.addEventListener("click", () => {

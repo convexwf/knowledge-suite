@@ -23,6 +23,7 @@ export interface ReaderRenderContext {
   resolveAssetUrl?: (sourceUrl: string) => Promise<string>;
   registerObjectUrl?: (url: string) => void;
   onDiagnostic?: (diagnostic: ReaderRenderDiagnostic) => void;
+  onSourceSection?: (section: ReaderSection, sectionIndex: number, blocks: HTMLElement[]) => void;
 }
 
 export interface ReaderRenderDiagnostic {
@@ -143,6 +144,7 @@ export async function renderDocument(
       block.dataset.sectionIndex = String(sectionIndex);
       target.append(block);
     }
+    context.onSourceSection?.(section, sectionIndex, blocks);
   }
   if (!assetQueue.supportsIntersectionObserver) await assetQueue.waitForIdle();
 }

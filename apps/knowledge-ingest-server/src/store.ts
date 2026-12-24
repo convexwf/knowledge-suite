@@ -2557,6 +2557,12 @@ export class KnowledgeStore {
 
   // ── document loading ───────────────────────────────────────────────────
 
+  async loadDocumentItemId(docId: string): Promise<string | undefined> {
+    await this.ensure();
+    const row = this.database!.prepare("SELECT item_id FROM documents WHERE doc_id = ?").get(docId);
+    return row?.item_id as string | undefined;
+  }
+
   async loadDocument(docId: string): Promise<KnowledgeDocument | undefined> {
     await this.ensure();
     return this.readJson<KnowledgeDocument>(`documents/${docId}.json`).catch(() => undefined);

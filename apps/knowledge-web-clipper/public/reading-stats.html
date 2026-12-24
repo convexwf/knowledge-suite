@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Reading Stats</title>
+    <link rel="stylesheet" href="reading-stats.css" />
+  </head>
+  <body>
+    <main class="stats-shell">
+      <header class="page-heading">
+        <div>
+          <a class="back-link" href="items.html">← Library</a>
+          <h1>Reading Stats</h1>
+        </div>
+        <span id="library-name" class="library-name"></span>
+      </header>
+
+      <form id="filters" class="panel filters" aria-label="Reading stats filters">
+        <label>Date range
+          <select id="period">
+            <option value="today">Today</option>
+            <option value="week" selected>Last 7 days</option>
+            <option value="month">Last 30 days</option>
+            <option value="custom">Custom range</option>
+          </select>
+        </label>
+        <label>Category
+          <select id="category">
+            <option value="">All categories</option>
+          </select>
+        </label>
+        <div id="custom-range" class="custom-range" hidden>
+          <label>Start <input id="from" type="datetime-local" disabled /></label>
+          <label>End <input id="to" type="datetime-local" disabled /></label>
+          <button class="apply-button" type="submit">Apply range</button>
+        </div>
+        <div class="filter-feedback">
+          <output id="range-label"></output>
+          <p id="filter-error" class="error" role="alert" hidden></p>
+        </div>
+      </form>
+      <div id="load-state" class="panel load-state">
+        <p id="status" role="status">Loading reading stats…</p>
+        <button id="retry" type="button" hidden>Retry</button>
+      </div>
+
+      <div id="results" class="results" hidden>
+        <section class="totals" aria-label="Totals for the selected range">
+          <div class="panel metric metric-chars">
+            <h2>Characters read</h2>
+            <p><strong id="total-chars">0</strong></p>
+          </div>
+          <div class="panel metric metric-blocks">
+            <h2>Blocks read</h2>
+            <p><strong id="total-blocks">0</strong></p>
+          </div>
+        </section>
+
+        <section class="panel trend-panel" aria-labelledby="trend-title">
+          <header class="section-heading">
+            <div>
+              <h2 id="trend-title">Reading trend</h2>
+              <p id="trend-note" class="section-note">Select a bar to see the items for that period.</p>
+            </div>
+            <div class="metric-switch" role="group" aria-label="Trend metric">
+              <button type="button" id="trend-chars" aria-pressed="true">Characters</button>
+              <button type="button" id="trend-blocks" aria-pressed="false">Blocks</button>
+            </div>
+          </header>
+          <div class="chart">
+            <div id="chart-scale" class="chart-scale" aria-hidden="true"></div>
+            <div class="chart-scroll">
+              <div id="trend-bars" class="trend-bars" role="group" aria-label="Reading periods"></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="item-details" class="panel details-panel" aria-labelledby="details-title">
+          <header class="section-heading">
+            <div>
+              <h2 id="details-title">Item breakdown</h2>
+              <p id="details-range" class="section-note">Full date range</p>
+            </div>
+            <button id="clear-bucket" type="button" hidden>Show full range</button>
+          </header>
+          <div class="table-scroll">
+            <table id="items-table" aria-labelledby="details-title" hidden>
+              <thead>
+                <tr><th scope="col">Item</th><th scope="col">Category</th><th scope="col">Characters read</th><th scope="col">Blocks read</th></tr>
+              </thead>
+              <tbody id="items"></tbody>
+            </table>
+          </div>
+          <p id="details-status" class="details-status" role="status" hidden></p>
+          <button id="retry-details" type="button" hidden>Retry</button>
+          <nav id="pagination" class="pagination" aria-label="Item pagination" hidden>
+            <span id="item-count"></span>
+            <button id="previous" type="button">Previous</button>
+            <button id="next" type="button">Next</button>
+          </nav>
+        </section>
+      </div>
+    </main>
+    <script type="module" src="reading-stats.js"></script>
+  </body>
+</html>

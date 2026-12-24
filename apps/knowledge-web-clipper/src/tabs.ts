@@ -1,7 +1,7 @@
 const READER_PAGE = "reader.html";
 const ITEMS_PAGE = "items.html";
 const ANNOTATIONS_PAGE = "annotations.html";
-const REUSABLE_PAGES = [READER_PAGE, ITEMS_PAGE, ANNOTATIONS_PAGE];
+const REUSABLE_PAGES = [READER_PAGE, ITEMS_PAGE, ANNOTATIONS_PAGE, "reading-stats.html"];
 
 export async function openKnowledgePage(path: string): Promise<void> {
   const url = chrome.runtime.getURL(path);
