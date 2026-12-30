@@ -12,6 +12,7 @@ import {
   annotationTodoDone
 } from "./annotation-utils.js";
 import { stripSectionAnchors } from "./markdown-utils.js";
+import { installCodePreview } from "./code-preview.js";
 import { renderDocument, renderTranslationPart } from "./reader-renderer.js";
 import { groupTranslationParts, type TranslationDisplayGroup } from "./translation-layout.js";
 import { buildSectionElementIndex, sectionIdAtReadingLine } from "./reader-progress.js";
@@ -52,6 +53,7 @@ import {
 const titleOutput = mustGet<HTMLElement>("reader-title");
 const kickerOutput = mustGet<HTMLElement>("reader-kicker");
 const metaOutput = mustGet<HTMLElement>("reader-meta");
+let disposeCodePreview: (() => void) | undefined;
 const contentOutput = mustGet<HTMLElement>("reader-content");
 const feedback = new PageFeedback(mustGet<HTMLElement>("reader-toast"));
 const outlineOutput = mustGet<HTMLElement>("outline-list");
@@ -309,6 +311,7 @@ async function switchServerProfile(profileId: string): Promise<void> {
 }
 
 async function reloadServerProfile(): Promise<void> {
+  disposeCodePreview?.();
   settings = await getSettings();
   client = createKnowledgeApiClient(settings, category);
   renderServerProfileOptions(serverProfileSelect, settings);
@@ -557,6 +560,7 @@ async function renderReaderDocument(documentModel: KnowledgeDocument, restoreSec
   for (const url of objectUrls) URL.revokeObjectURL(url);
   objectUrls.clear();
 
+  disposeCodePreview?.();
   await renderDocument(documentModel, contentOutput, {
     resolveAsset: async (assetId) => {
       const cacheKey = `${currentReaderCacheScope}|asset|${assetId}`;
@@ -571,6 +575,7 @@ async function renderReaderDocument(documentModel: KnowledgeDocument, restoreSec
     onDiagnostic: (diagnostic) => console.warn("[Reader] section diagnostic", diagnostic)
   });
   if (generation !== readerLoadGeneration) return;
+  disposeCodePreview = installCodePreview(contentOutput, client.codePreview);
   currentDocId = documentModel.doc_id;
   sectionElementIndex = buildSectionElementIndex(contentOutput);
   contentSectionIds = collectSectionIds(contentOutput);

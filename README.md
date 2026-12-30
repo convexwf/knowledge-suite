@@ -147,6 +147,7 @@ experience:
 - **Document outline** — navigate by heading structure in the left sidebar.
 - **Inline translation** — render translations written by an external agent
   under the matching source sections; the reader itself has no translate button.
+- **Code preview** — Hover over a GitHub or GitLab commit permalink with a line anchor to preview the excerpt. Pin it to compare with another reference, or inspect the file patch. [Configuration and limits](docs/code-reference-preview.zh-CN.md).
 - **Copy Markdown** — one-click copy of the full document.
 - **Reparse** — re-process the raw document with updated parser code.
 

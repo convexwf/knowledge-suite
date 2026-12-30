@@ -68,6 +68,8 @@ function normalizedUrlFromItem(item: KnowledgeItem & { normalizedUrl?: string })
   return item.itemId;
 }
 
+import type { PreviewRequest, Preview } from "./code-preview.js";
+
 export interface KnowledgeApiClient {
   health(): Promise<HealthResult>;
   scanStore(): Promise<StoreMaintenanceScan>;
@@ -183,6 +185,7 @@ export interface KnowledgeApiClient {
     next: { itemId: string; title?: string; normalizedUrl?: string } | null;
   }>;
   itemAnnotations(itemId: string, signal?: AbortSignal): Promise<AnnotationListResult>;
+  codePreview(input: PreviewRequest, signal: AbortSignal): Promise<Preview>;
   annotationContext(itemId: string, annotationId: string, docId: string, signal?: AbortSignal): Promise<AnnotationContext>;
   saveItemAnnotation(itemId: string, annotation: Annotation, expectedUpdatedAt?: string): Promise<AnnotationSaveResult>;
   deleteItemAnnotation(itemId: string, annotationId: string, expectedUpdatedAt?: string): Promise<AnnotationDeleteResult>;
@@ -656,6 +659,16 @@ export function createKnowledgeApiClient(settings: ExtensionSettings, category =
       undefined,
       { ...options, signal }
     ),
+    codePreview: async (input, signal) => {
+      try {
+        return await request<Preview>(baseUrl, settings.token, "POST", "/api/code-references/preview", input, { ...options, signal });
+      } catch (error) {
+        if (signal.aborted) throw error;
+        const message = error instanceof Error ? error.message : "";
+        const reason = /"error":"([^"]{1,60})"/.exec(message)?.[1];
+        throw new Error(reason || "无法预览，请打开原链接");
+      }
+    },
     annotationContext: (itemId, annotationId, docId, signal) => request<AnnotationContext>(
       baseUrl,
       settings.token,

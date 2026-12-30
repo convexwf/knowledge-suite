@@ -1,3 +1,4 @@
+import { createCodePreview, PreviewError } from "./code-preview.js";
 import cors from "@fastify/cors";
 import websocket from "@fastify/websocket";
 import fastify, { type FastifyReply } from "fastify";
@@ -93,6 +94,7 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
   const maxImportBytes = config.maxImportBytes ?? 100 * 1024 * 1024;
   const categories = config.categories ?? ["default", "bot"];
   const effectiveConfig: ServerConfig = { ...config, maxImportBytes, categories };
+  const codePreview = createCodePreview(config.token);
   const githubClient = new GitHubClient({
     apiUrl: config.githubApiUrl ?? "https://api.github.com",
     token: config.githubToken,
@@ -1535,6 +1537,16 @@ export async function buildServer(config: RuntimeServerConfig = loadConfig()) {
         await parsed.cleanup();
       }
     });
+  });
+
+  app.post("/api/code-references/preview", { bodyLimit: 8192 }, async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      return await codePreview(request.body);
+    } catch (error) {
+      if (error instanceof PreviewError) return reply.code(error.status).send({ error: error.message });
+      return reply.code(502).send({ error: "源码服务暂不可用" });
+    }
   });
 
   app.post("/api/import/markdown", async (request, reply) => {

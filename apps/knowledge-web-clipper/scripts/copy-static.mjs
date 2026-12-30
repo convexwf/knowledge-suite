@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const files = [
+  ["public/code-preview.css", "dist/code-preview.css"],
   ["public/manifest.json", "dist/manifest.json"],
   ["public/side-panel.html", "dist/side-panel.html"],
   ["public/side-panel.css", "dist/side-panel.css"],
